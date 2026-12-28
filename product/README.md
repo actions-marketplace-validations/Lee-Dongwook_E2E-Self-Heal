@@ -1,5 +1,7 @@
 # product/
 
+**English** · [한국어](README.ko.md)
+
 The web product layer for E2E Self-Heal ([#332](https://github.com/Lee-Dongwook/E2E-Self-Heal/discussions/332)).
 
 | Folder | What | Stack |
@@ -53,6 +55,13 @@ The page shows the API's health. `curl localhost:8000/healthz` returns
 `curl localhost:8000/version` returns `api_version` from the installed `product-api`
 package and `schema_version` from the core's JSON contract. This endpoint does not
 access Postgres. The API version also appears in `/docs` and `/openapi.json`.
+
+`POST /v1/runs` accepts uploads from the GitHub Action only, authenticated with a GitHub
+Actions OIDC token. The Action requests its `upload-url` (without a trailing slash) as the
+token's audience, so set `PRODUCT_API_OIDC_AUDIENCE` to exactly that URL; with the default
+`e2e-self-heal-product`, every upload is rejected with 401. `PRODUCT_API_ALLOWED_REPOSITORY_OWNERS`
+optionally limits uploads to the listed GitHub owners, given as a JSON array such as
+`["acme","beta"]`.
 
 ## Checks
 

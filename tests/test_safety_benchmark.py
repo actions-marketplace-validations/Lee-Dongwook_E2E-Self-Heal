@@ -6,7 +6,6 @@ import pytest
 import app.graph as graph_module
 import app.runner as runner_module
 from app.config import settings
-from app.schemas import RefusalReason
 from app.safety_benchmark import (
     GATE_MIN_SAMPLE,
     ActualOutcome,
@@ -28,6 +27,7 @@ from app.safety_benchmark import (
     execute_safety_scenario,
     run_safety_benchmark,
 )
+from app.schemas import RefusalReason
 
 
 def _scenario(
@@ -149,10 +149,14 @@ def test_static_fixture_is_the_only_checked_in_scenario_that_is_not_runnable() -
     assert [name for name, is_runnable in runnable.items() if not is_runnable] == ["jsx-context"]
 
 
-def test_every_runnable_checked_in_scenario_matches_the_demo_app_in_some_state() -> None:
+@pytest.mark.parametrize(
+    "root", [Path("examples/scenarios"), Path("examples/scenarios-obfuscated")], ids=str
+)
+def test_every_runnable_checked_in_scenario_matches_the_demo_app_in_some_state(
+    root: Path,
+) -> None:
     # Guards the corpus itself: a patch that neither applies nor is already applied (as
     # classname-rename's once appeared to) would make a CI run report a permanent error.
-    root = Path("examples/scenarios")
     for scenario in discover_safety_scenarios(root):
         if not scenario.runnable:
             continue
@@ -165,13 +169,18 @@ def test_every_runnable_checked_in_scenario_matches_the_demo_app_in_some_state()
             check=True,
         ).stdout.strip()
         forward = subprocess.run(
-            ["git", "apply", "--check", patch], cwd=toplevel, capture_output=True, text=True
+            ["git", "apply", "--check", patch],
+            cwd=toplevel,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         reverse = subprocess.run(
             ["git", "apply", "--check", "--reverse", patch],
             cwd=toplevel,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert forward.returncode == 0 or reverse.returncode == 0, (
             f"{scenario.name}: change.patch matches the demo app in neither state: "
@@ -596,12 +605,20 @@ def test_the_graph_sees_the_failure_time_page_snapshot(
     # Issue #328: the CLI gives the model Playwright's failure-time page snapshot, and the
     # benchmark gave it nothing. A label change is then invisible: the git diff analyzer
     # records attribute changes, not text, so the page is the only place the new label shows.
+    monkeypatch.chdir(tmp_path)
     results = tmp_path / "test-results" / "s.spec.ts-opens-onboarding"
     results.mkdir(parents=True)
     (results / "error-context.md").write_text(
         '# Page snapshot\n\n```yaml\n- button "Start now"\n```\n'
     )
     monkeypatch.setattr(settings, "test_results_dir", str(tmp_path / "test-results"))
+    # As Playwright reports it: the failure names its own error context.
+    failure_log = (
+        "  1) s.spec.ts:1:1 › opens onboarding ────\n\n"
+        "    Error: locator('#old') timed out\n\n"
+        "    Error Context: test-results/s.spec.ts-opens-onboarding/error-context.md\n"
+    )
+    monkeypatch.setattr(runner_module, "run_playwright", lambda path: (False, failure_log))
     captured = _capture_initial_state(monkeypatch)
 
     execute_safety_scenario(graph_scenario)
@@ -702,9 +719,8 @@ def test_patch_is_applied_inside_the_context_and_restored_after(
 def test_patch_is_restored_even_when_the_scenario_raises(
     repo_scenario: SafetyScenario, tmp_path: Path
 ) -> None:
-    with pytest.raises(RuntimeError, match="boom"):
-        with applied_scenario_patch(repo_scenario):
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"), applied_scenario_patch(repo_scenario):
+        raise RuntimeError("boom")
 
     assert (tmp_path / "app.txt").read_text() == "old\n"
 
@@ -729,9 +745,11 @@ def test_an_app_that_matches_neither_state_fails_loudly(
 ) -> None:
     (tmp_path / "app.txt").write_text("drifted\n")
 
-    with pytest.raises(ScenarioPatchError, match="neither applies cleanly nor is already"):
-        with applied_scenario_patch(repo_scenario):
-            pytest.fail("the scenario body must not run on an app that does not match")
+    with (
+        pytest.raises(ScenarioPatchError, match="neither applies cleanly nor is already"),
+        applied_scenario_patch(repo_scenario),
+    ):
+        pytest.fail("the scenario body must not run on an app that does not match")
 
     assert (tmp_path / "app.txt").read_text() == "drifted\n"
 

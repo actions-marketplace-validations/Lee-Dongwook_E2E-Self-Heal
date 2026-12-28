@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.shadow.config import MissPolicy
-from app.shadow.match_options import MatchOptions
 from app.shadow.injector import MockInjector
+from app.shadow.match_options import MatchOptions
 from app.shadow.matcher import SnapshotMatcher
 from app.shadow.schemas import CapturedRequest, CapturedResponse, NetworkSnapshot
 
@@ -116,7 +116,7 @@ def test_mock_injector_sync_fulfill_base64():
     injector = MockInjector(mock_page)
     injector.inject_mock("**/*", snapshots)
 
-    pattern, handler = mock_page.route.call_args[0]
+    _pattern, handler = mock_page.route.call_args[0]
     handler(mock_route, mock_request)
 
     mock_route.fulfill.assert_called_once_with(
@@ -139,7 +139,7 @@ def test_mock_injector_sync_abort_on_no_match():
     injector = MockInjector(mock_page)
     injector.inject_mock("**/*", snapshots)
 
-    pattern, handler = mock_page.route.call_args[0]
+    _pattern, handler = mock_page.route.call_args[0]
     handler(mock_route, mock_request)
 
     # Verify aborted

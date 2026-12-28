@@ -1,17 +1,20 @@
 import json
 import re
 import subprocess
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import NoReturn
 from unittest.mock import patch
+
 import pytest
 from typer.testing import CliRunner
+
 import app.cli as cli_module
 from app.cli import app
 from app.config import settings
 from app.healing_history import load_history
 from app.sandbox import SandboxViolation
-from app.schemas import RefusalReason, SCHEMA_VERSION, RepairSummary, SuiteSummary
+from app.schemas import SCHEMA_VERSION, RefusalReason, RepairSummary, SuiteSummary
 from app.state import AgentState
 from app.utils.files import atomic_write
 
@@ -49,7 +52,7 @@ def mock_graph_success(monkeypatch):
                 atomic_write(Path(state["test_script_path"]), state["current_code"])
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
 
 
 @pytest.fixture
@@ -65,7 +68,7 @@ def mock_graph_failure(monkeypatch: pytest.MonkeyPatch) -> None:
                 atomic_write(Path(state["test_script_path"]), state["current_code"])
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
 
 
 @pytest.fixture
@@ -78,7 +81,7 @@ def mock_graph_crash_after_write(monkeypatch: pytest.MonkeyPatch) -> None:
                 atomic_write(Path(state["test_script_path"]), candidate)
             raise OSError("probe: post-write failure")
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
 
 
 @pytest.fixture
@@ -100,7 +103,7 @@ def mock_review_graph(monkeypatch):
             }
             return state
 
-    monkeypatch.setattr(cli_module, "build_review_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_review_graph", MockGraph)
 
 
 def test_cli_review_emits_report_and_leaves_file_unmodified(
@@ -263,7 +266,7 @@ def test_cli_review_fails_for_an_incomplete_provider_review(monkeypatch, tmp_pat
             }
             return state
 
-    monkeypatch.setattr(cli_module, "build_review_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_review_graph", MockGraph)
     test_file = tmp_path / "test.spec.ts"
     test_file.write_text("await page.click('#cta')")
     log_file = tmp_path / "error.log"
@@ -365,7 +368,7 @@ def test_heal_file_no_memory_bypasses_persistence(
             atomic_write(Path(state["test_script_path"]), replacement)
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
     monkeypatch.setattr(
         cli_module,
         "append_record",
@@ -406,7 +409,7 @@ def test_cli_no_memory_passes_disabled_state_to_the_graph(
             atomic_write(Path(state["test_script_path"]), state["current_code"])
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
 
     result = CliRunner().invoke(app, [str(test_file), "--log", str(log_file), "--no-memory"])
 
@@ -478,7 +481,7 @@ def test_heal_file_records_only_committed_selector_repairs(
             atomic_write(Path(state["test_script_path"]), replacement)
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
     error = "Error: waiting for locator('#old') timed out"
 
     assert cli_module._heal_file(test_file, error, [], dry_run=False).is_success is True
@@ -521,7 +524,7 @@ def test_heal_file_does_not_rerecord_memory_repairs(
             atomic_write(Path(state["test_script_path"]), replacement)
             return state
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MemoryGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MemoryGraph)
     monkeypatch.setattr(
         cli_module,
         "append_record",
@@ -579,7 +582,7 @@ def test_cli_heal_file_post_write_exception_propagates(
                 atomic_write(Path(state["test_script_path"]), candidate)
             raise OSError("probe: post-write failure")
 
-    monkeypatch.setattr(cli_module, "build_graph", lambda: MockGraph())
+    monkeypatch.setattr(cli_module, "build_graph", MockGraph)
     with pytest.raises(OSError, match="probe: post-write failure"):
         cli_module._heal_file(test_file, "Timeout error waiting for selector", [], dry_run=False)
     assert test_file.read_text() == original
@@ -791,7 +794,8 @@ def test_cli_init_scaffolds_workflow_successfully(monkeypatch, tmp_path) -> None
     target_file = tmp_path / ".github" / "workflows" / "e2e-healer.yml"
     assert target_file.exists()
     workflow = target_file.read_text()
-    assert "uses: Lee-Dongwook/E2E-Self-Heal@v0.4.0" in workflow
+    # The Action is pinned to the release of the CLI that scaffolded it, never a stale tag.
+    assert f"uses: Lee-Dongwook/E2E-Self-Heal@v{package_version('ai-driven-e2e')}\n" in workflow
     assert "mode: review" in workflow
     assert "nvidia-api-key: ${{ secrets.NVIDIA_API_KEY }}" in workflow
     assert "permissions:\n  contents: read" in workflow
@@ -819,7 +823,7 @@ def test_cli_init_prevents_overwrite_unless_forced(monkeypatch, tmp_path) -> Non
     # Added "--scaffold" along with "--force"
     result_forced = runner.invoke(app, ["init", "--scaffold", "--force"])
     assert result_forced.exit_code == 0
-    assert "uses: Lee-Dongwook/E2E-Self-Heal@v0.4.0" in target_file.read_text()
+    assert f"E2E-Self-Heal@v{package_version('ai-driven-e2e')}\n" in target_file.read_text()
 
 
 def test_cli_heal_notifies_slack_single_file(monkeypatch, tmp_path) -> None:

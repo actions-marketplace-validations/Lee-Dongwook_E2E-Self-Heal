@@ -1,6 +1,6 @@
 [project]
 name = "ai-driven-e2e"
-version = "0.6.0"
+version = "0.7.0"
 description = "LangGraph-based AI-driven E2E test self-healing engine (CLI core + CI integration)"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -68,6 +68,38 @@ packages = ["app"]
 [tool.ruff]
 target-version = "py313"
 line-length = 100
+# Ruff 0.17 also formats Python inside Markdown; the docs' code blocks are written by hand.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+# An explicit list, so a change to ruff's default set can't change what CI enforces. Family
+# prefixes still pick up rules ruff newly stabilizes in them; ruff is locked in uv.lock, so those
+# surface only on a ruff bump's own PR. Families are adopted in steps: CONTRIBUTING.md ("Lint
+# rules") has the plan and what is left out, and why.
+select = [
+    "E4", "E7", "E9", "F",  # ruff's defaults before 0.17
+    "I",  # import sorting
+    # Families with no or a handful of violations, adopted whole to keep it that way.
+    "ASYNC", "C4", "DTZ", "EXE", "FA", "FLY", "FURB", "G", "INT", "LOG", "PGH", "PIE", "PLE",
+    "PYI", "T10", "W", "YTT",
+    "UP", "SIM", "RET", "ISC",  # step 2: mostly mechanical
+    "B", "BLE", "RUF", "PLW", "PLC",  # step 3: each violation was judged
+]
+extend-ignore = [
+    # Turning `(str, Enum)` into `StrEnum` changes `str()` and f-strings (`RefusalReason.X`
+    # becomes `x`), which log lines and messages print.
+    "UP042",
+    # A PEP 695 `type` alias is a named type to pydantic: `StateSnapshot` would add a definition
+    # to the snapshot JSON schema.
+    "UP040",
+]
+# `›` is Playwright's reporter separator, `×` a deliberate multiplication sign in reports, and
+# the full-width parentheses are CJK README text the release-pin script matches.
+allowed-confusables = ["›", "×", "（", "）"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Typer declares CLI parameters as `param: T = typer.Option(...)`; the call runs once at import.
+extend-immutable-calls = ["typer.Argument", "typer.Option"]
 
 [tool.pyright]
 pythonVersion = "3.13"

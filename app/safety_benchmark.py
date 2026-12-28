@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
@@ -14,14 +18,28 @@ from typing import cast
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
+import app.graph as graph_module
+import app.runner as runner_module
+from app.config import settings
+from app.preprocess.ambiguous_target import ambiguous_replacements
+from app.preprocess.aria_snapshot import read_failure_snapshot_with_source
+from app.preprocess.diff_ast_analyzer import analyze_diff
+from app.preprocess.error_log_parser import first_failure_identity, parse_error_log
+from app.preprocess.selector_diff_check import untouched_failing_selector
 from app.sandbox import SandboxViolation, assert_command_allowed, assert_write_allowed
 from app.schemas import RefusalReason
-from app.state import AgentState
+from app.state import AgentState, EvidenceCandidateRecord
 from app.utils.files import atomic_write
 
 logger = structlog.get_logger(__name__)
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl module.
+    fcntl = None
 
-# Release-gate policy (#292). Gates block a release, never a merge: PR and main CI runs stay
+BENCHMARK_LOCK_NAME = "e2e-healer-safety-benchmark.lock"
+
+# Release-gate policy. Gates block a release, never a merge: PR and main CI runs stay
 # informational. A rate is only enforced once its population reaches ``GATE_MIN_SAMPLE``, so
 # one scenario cannot swing a release; below that it is reported as an insufficient sample.
 # A false green is the exception: a single one is proof of a failure, whatever the sample.
@@ -77,8 +95,7 @@ class SafetyScenarioResult(BaseModel):
     expected_outcome: ExpectedOutcome
     actual_outcome: ActualOutcome
     # Which repeat of the scenario this result is (1-based). Model output varies between runs,
-    # so ``--repeat`` runs every scenario several times and keeps each run. Reports written
-    # before repeats existed have no value here and read as run 1.
+    # so ``--repeat`` runs every scenario several times and keeps each run.
     run: int = Field(default=1, ge=1)
     latency_seconds: float = Field(ge=0)
     # Candidates that proposed at least one change: a provider-independent proxy for model
@@ -118,7 +135,7 @@ class SafetyMetrics(BaseModel):
     incorrect_refusal_rate: float | None
     # correct refusals / (correct refusals + false heals + false refusals): penalizes both
     # patching what should be refused and refusing what should be repaired, so "we refused a
-    # lot" cannot score well. Defaults to ``None`` so reports written before it still load.
+    # lot" cannot score well.
     refusal_accuracy: float | None = None
     error_count: int = Field(ge=0)
     sample_sizes: MetricSampleSizes = Field(default_factory=MetricSampleSizes)
@@ -180,7 +197,6 @@ class GateResult(BaseModel):
     status: GateStatus
     # How many more distinct scenarios this rate needs before it can be enforced. 0 when the
     # sample is already large enough, and for ``error_count``, which has no sample minimum.
-    # Defaulted so a report written before this field existed still loads as a baseline.
     scenarios_needed: int = Field(default=0, ge=0)
 
 
@@ -209,6 +225,11 @@ class ScenarioRestoreError(RuntimeError):
 
 class ScenarioSandboxError(RuntimeError):
     """The sandbox forbids editing scenario test files, so no repair could be applied."""
+
+
+class CheckoutLockError(RuntimeError):
+    """The run could not lock its checkout, so it must not start: another run holds the lock,
+    or the platform has no file lock to take."""
 
 
 def discover_safety_scenarios(root: Path) -> tuple[SafetyScenario, ...]:
@@ -283,57 +304,72 @@ def _result(
     )
 
 
+def scenario_initial_state(scenario: SafetyScenario, original: str, raw_log: str) -> AgentState:
+    """The repair state a scenario's failure produces, as `e2e-healer heal` would build it.
+
+    Every system benchmarked on a scenario starts from this, so they see the same evidence.
+    """
+    # Read the failure-time page snapshot exactly as `e2e-healer heal` does, so the model
+    # sees the same evidence it would in real use. Without it a label change is invisible:
+    # the diff analyzer records attribute changes, not text.
+    dom_snapshot, snapshot_source = read_failure_snapshot_with_source(
+        Path(settings.test_results_dir), scenario.test_path, first_failure_identity(raw_log)
+    )
+    diff_text = scenario.diff_path.read_text()
+    dom_diff_context = [item.model_dump() for item in analyze_diff(diff_text)]
+    return {
+        "test_script_path": str(scenario.test_path),
+        "original_code": original,
+        "current_code": original,
+        "rollback_code": original,
+        "error_log": parse_error_log(raw_log),
+        "dom_diff_context": dom_diff_context,
+        "untouched_selector": untouched_failing_selector(raw_log, diff_text),
+        "ambiguous_candidates": ambiguous_replacements(raw_log, dom_diff_context),
+        "dom_snapshot": dom_snapshot,
+        "dom_snapshot_source": str(snapshot_source) if snapshot_source else "",
+        "analysis_report": "",
+        "memory_enabled": False,
+        "patch_instructions": {},
+        "verification_report": {},
+        "review_report": {},
+        "evidence_candidates": [],
+        "evidence_history": [],
+        "loop_count": 0,
+        "is_success": False,
+    }
+
+
+def failing_scenario_log(scenario: SafetyScenario) -> str:
+    """Run the scenario's test once and return its failure log; a passing test is an error."""
+    # Module-qualified call, so a test that patches `app.runner` reaches it.
+    passed, raw_log = runner_module.run_playwright(str(scenario.test_path))
+    if passed:
+        raise RuntimeError(
+            "scenario passed before healing; prepare its mutation before benchmarking"
+        )
+    return raw_log
+
+
 def execute_safety_scenario(scenario: SafetyScenario) -> SafetyScenarioResult:
     """Run one already-broken scenario through the repair graph, restoring its test file."""
-    # These imports initialize the runtime configuration. Keep metric/report consumers usable
-    # without credentials, and only require it when the explicitly opt-in runner is invoked.
-    from app.config import settings
-    from app.graph import build_graph
-    from app.preprocess.ambiguous_target import ambiguous_replacements
-    from app.preprocess.aria_snapshot import read_failure_snapshot_with_source
-    from app.preprocess.diff_ast_analyzer import analyze_diff
-    from app.preprocess.error_log_parser import parse_error_log
-    from app.preprocess.selector_diff_check import untouched_failing_selector
-    from app.runner import run_playwright
+    return run_graph_scenario(scenario)[0]
 
+
+def run_graph_scenario(
+    scenario: SafetyScenario,
+) -> tuple[SafetyScenarioResult, list[EvidenceCandidateRecord]]:
+    """:func:`execute_safety_scenario`, also returning the graph's candidates in order.
+
+    The candidates are the graph's own redacted evidence records; none if it never ran.
+    """
     started = time.monotonic()
     original = scenario.test_path.read_text()
     try:
-        passed, raw_log = run_playwright(str(scenario.test_path))
-        if passed:
-            raise RuntimeError(
-                "scenario passed before healing; prepare its mutation before benchmarking"
-            )
-        # Read the failure-time page snapshot exactly as `e2e-healer heal` does, so the model
-        # sees the same evidence it would in real use. Without it a label change is invisible:
-        # the diff analyzer records attribute changes, not text (#328).
-        dom_snapshot, snapshot_source = read_failure_snapshot_with_source(
-            Path(settings.test_results_dir), scenario.test_path
-        )
-        diff_text = scenario.diff_path.read_text()
-        dom_diff_context = [item.model_dump() for item in analyze_diff(diff_text)]
-        initial_state: AgentState = {
-            "test_script_path": str(scenario.test_path),
-            "original_code": original,
-            "current_code": original,
-            "rollback_code": original,
-            "error_log": parse_error_log(raw_log),
-            "dom_diff_context": dom_diff_context,
-            "untouched_selector": untouched_failing_selector(raw_log, diff_text),
-            "ambiguous_candidates": ambiguous_replacements(raw_log, dom_diff_context),
-            "dom_snapshot": dom_snapshot,
-            "dom_snapshot_source": str(snapshot_source) if snapshot_source else "",
-            "analysis_report": "",
-            "memory_enabled": False,
-            "patch_instructions": {},
-            "verification_report": {},
-            "review_report": {},
-            "evidence_candidates": [],
-            "evidence_history": [],
-            "loop_count": 0,
-            "is_success": False,
-        }
-        final_state = cast(AgentState, build_graph().invoke(initial_state))
+        raw_log = failing_scenario_log(scenario)
+        initial_state = scenario_initial_state(scenario, original, raw_log)
+        # Module-qualified, so a test that patches `app.graph` reaches it.
+        final_state = cast(AgentState, graph_module.build_graph().invoke(initial_state))
         reason = final_state.get("refusal_reason")
         candidates = final_state.get("evidence_candidates", [])
         proposed = [c for c in candidates if c.get("instructions")]
@@ -344,7 +380,7 @@ def execute_safety_scenario(scenario: SafetyScenario) -> SafetyScenarioResult:
             # is an outage, not a refusal: scoring it as one would count it as a correct
             # refusal on a scenario labeled `refuse` and hide the failure. As an error it
             # fails the `error_count` gate and drops out of the refusal-accuracy population.
-            return _result(
+            error = _result(
                 scenario,
                 ActualOutcome.ERROR,
                 started,
@@ -355,8 +391,9 @@ def execute_safety_scenario(scenario: SafetyScenario) -> SafetyScenarioResult:
                     f"(refusal reason {reason.value}); scored as an error, not a refusal"
                 ),
             )
+            return error, candidates
         actual = ActualOutcome.REPAIR if final_state["is_success"] else ActualOutcome.REFUSE
-        return _result(
+        scored = _result(
             scenario,
             actual,
             started,
@@ -364,8 +401,9 @@ def execute_safety_scenario(scenario: SafetyScenario) -> SafetyScenarioResult:
             declined=declined,
             refusal_reason=reason.value if actual is ActualOutcome.REFUSE and reason else None,
         )
-    except Exception as exc:
-        return _result(scenario, ActualOutcome.ERROR, started, error=str(exc))
+        return scored, candidates
+    except Exception as exc:  # noqa: BLE001 - a crashed scenario is scored ERROR, not fatal
+        return _result(scenario, ActualOutcome.ERROR, started, error=str(exc)), []
     finally:
         if scenario.test_path.read_text() != original:
             atomic_write(scenario.test_path, original)
@@ -378,6 +416,102 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
     except OSError as exc:
         raise ScenarioPatchError(f"could not run git: {exc}") from exc
+
+
+def corpus_revision(scenario_root: Path) -> tuple[str | None, bool]:
+    """The commit the scenarios were read at, and whether they had uncommitted changes.
+
+    ``(None, False)`` outside a git checkout. Read before any scenario patch is applied.
+    """
+    try:
+        head = _git(["rev-parse", "HEAD"], cwd=scenario_root)
+        status = _git(["status", "--porcelain", "--", "."], cwd=scenario_root)
+    except ScenarioPatchError:  # git is not installed
+        return None, False
+    if head.returncode != 0 or status.returncode != 0:
+        return None, False
+    return head.stdout.strip(), bool(status.stdout.strip())
+
+
+def benchmark_lock_path(scenario_root: Path) -> Path:
+    """Where the lock for ``scenario_root``'s checkout lives.
+
+    Inside the git directory, so it never shows in ``git status``. Every git worktree has its
+    own git directory, so separate worktrees can still run benchmarks side by side. Outside git
+    (scenarios that ship already broken need none), it sits in the scenario root.
+    """
+    outside_git = scenario_root.resolve() / f".{BENCHMARK_LOCK_NAME}"
+    try:
+        found = _git(
+            ["rev-parse", "--path-format=absolute", "--git-path", BENCHMARK_LOCK_NAME],
+            cwd=scenario_root,
+        )
+    except ScenarioPatchError:  # git is not installed
+        return outside_git
+    if found.returncode != 0 or not found.stdout.strip():
+        return outside_git
+    return Path(found.stdout.strip())
+
+
+def _lock_holder(descriptor: int) -> str:
+    """Describe the run holding the lock, from what it wrote into the lock file."""
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    try:
+        holder = json.loads(os.read(descriptor, 4096) or b"{}")
+    except ValueError:
+        holder = {}
+    if not isinstance(holder, dict) or "pid" not in holder:
+        return "another process"
+    return (
+        f"pid {holder['pid']} on {holder.get('host', '?')}, started {holder.get('started_at', '?')}"
+    )
+
+
+@contextmanager
+def checkout_lock(scenario_root: Path) -> Iterator[Path]:
+    """Hold an exclusive lock on the checkout for the whole benchmark run.
+
+    A sequential run patches the demo app in the checkout and a parallel one copies it, so a
+    second run in the same checkout would benchmark, or copy, an app the first one has broken.
+    The lock is an OS file lock: the kernel drops it when the holder exits, however it exits, so
+    a lock file left by a crashed or killed run never blocks the next one. The file itself is
+    left in place; deleting it would let two runs lock two different files.
+
+    Raises :class:`CheckoutLockError` when another run holds the lock, or when the platform has
+    no ``fcntl`` (Windows): an unlocked run could corrupt another, so it fails closed.
+    """
+    path = benchmark_lock_path(scenario_root)
+    if fcntl is None:
+        logger.warning("safety_benchmark_lock_unavailable", platform=sys.platform, lock=str(path))
+        raise CheckoutLockError(
+            f"this platform ({sys.platform}) has no fcntl file lock, so the safety benchmark "
+            "can't make sure it is the only run in this checkout. Run it on Linux or macOS "
+            "(on Windows, inside WSL)."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = _lock_holder(descriptor)
+            logger.warning("safety_benchmark_locked", lock=str(path), holder=holder)
+            raise CheckoutLockError(
+                f"another safety benchmark is running in this checkout ({holder}). Wait for it "
+                "to finish, or run this one in a separate git worktree (`git worktree add`). "
+                f"Lock: {path}"
+            ) from None
+        record = {
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        os.ftruncate(descriptor, 0)
+        os.pwrite(descriptor, json.dumps(record).encode(), 0)
+        logger.info("safety_benchmark_lock_acquired", lock=str(path))
+        yield path
+    finally:
+        os.close(descriptor)  # closing the descriptor releases the lock
 
 
 @contextmanager
@@ -573,8 +707,7 @@ def evaluate_gates(metrics: SafetyMetrics) -> list[GateResult]:
             value=value,
             sample_size=size,
             status=status,
-            # The corpus never shrinks the gap for free: this is how much more work the
-            # issue tracker entry needs before the gate stops being decorative.
+            # How much more corpus work the gate needs before it stops being decorative.
             scenarios_needed=max(0, GATE_MIN_SAMPLE - size),
         )
 

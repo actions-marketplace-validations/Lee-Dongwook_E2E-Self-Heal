@@ -7,6 +7,272 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
+- **Nodecode is an optional LLM provider** (#520, contributed by @ThomShark).
+  `E2E_HEALER_LLM_PROVIDER=nodecode` with `NODECODE_API_KEY` (or the generic
+  `E2E_HEALER_LLM_*` settings) calls Nodecode's OpenAI-compatible endpoint, by default
+  `https://api.nodecode.ai/v1` with `nodecode-cyber-v1`. Structured calls send a strict
+  `json_schema` response format, as for OrcaRouter; the contributor reports Nodecode accepts
+  it, but the maintainers have not run it. The default NVIDIA setup is unchanged.
+- **`e2e-healer architecture-benchmark` compares the repair graph with a one-shot baseline**
+  (#376). The baseline makes one model proposal from the Diagnoser's evidence and checks it with
+  one test run, under the graph's guardrails (architecture boundary, patch scope gates, AST lock)
+  and its pre-model ambiguous-target refusal. Both systems run on the same scenarios, model and
+  per-call budgets, interleaved, and are scored with the safety benchmark's labels and metrics.
+  The JSON report gives each system's per-class healing success, correct refusals, false greens,
+  attempts and latency, and every candidate each system proposed on each run (instructions,
+  outcome, rejection), redacted as in the `--json` evidence. It also records the run id, the
+  model settings and the corpus commit. A new opt-in
+  corpus, `examples/scenarios-obfuscated`, adds six scenarios of hashed ids and classes,
+  generated attributes, an inserted wrapper, a dropped handler, and a two-step dialog that needs
+  a second planning pass. It runs only when asked, never in CI.
+
+### Changed
+- **A release is tagged before its pull request merges.** Merging publishes the new `@vX.Y.Z`
+  pins in the README and the docs site, so `docs/RELEASING.md` now has the tag pushed on the
+  release pull request's head once its CI (including `examples-heal`) passes, and the merge done
+  with a merge commit so the tagged commit lands on `main` unchanged.
+
+### Fixed
+- **The product API accepts authenticated uploads** (#353). Its GitHub Actions OIDC authentication
+  (#370) was merged into a stacked branch two minutes after that branch's own pull request had
+  merged, so it never reached `main`: `POST /v1/runs` rejected every upload with 403 while the
+  Action and docs described OIDC uploads. It is on `main` now. Set `PRODUCT_API_OIDC_AUDIENCE`
+  to the Action's `upload-url` without a trailing slash, which is the audience the Action
+  requests, and give `PRODUCT_API_ALLOWED_REPOSITORY_OWNERS` as a JSON array
+  (`["acme","beta"]`). GitHub's signing keys are fetched once per process and reused until
+  `PRODUCT_API_OIDC_JWKS_TTL_SECONDS` expires, rather than on every upload; a token signed with
+  a key that isn't cached yet (GitHub rotated it) makes the API refetch the keys, at most once
+  every 30 seconds. Only one fetch of the keys runs at a time, and uploads arriving during it
+  wait for it instead of fetching again or being rejected.
+- **Project copies left by a killed parallel safety benchmark are cleaned up** (#459). A
+  `--jobs` run deletes its copies on exit, but a run killed outright (`kill -9`, out of memory)
+  left them in the temp directory forever. Copies now live in an `e2e-healer-safety-copies-`
+  directory whose owner lock the run and each worker hold while alive, and the next parallel run
+  deletes any whose lock is free. A copy still in use by a live run is never deleted, nor are
+  worker log directories. Copies from earlier versions (`e2e-healer-safety-*` without
+  `-copies-`) aren't recognized and have to be deleted by hand once.
+- **Each repair loop plans with the evidence of the run that just failed** (#511). The page
+  snapshot and the ambiguous-target check were computed once, before the first loop: after a
+  partial fix, the next diagnosis paired the new failure's log with the first failure's page,
+  and an ambiguity that only a later step revealed (a strict-mode violation, say) went to the
+  model instead of being refused. Every failed run now hands the next loop the snapshot it wrote
+  (none if it wrote none, never an older run's), and an ambiguous target in its log ends the run
+  with `ambiguous_target`, as one in the first failure does. `--selector-hint` still lifts it.
+  A rejected history candidate is still a cache miss: the model plans from the restored code's
+  own failure, not from the cached selector's run. The page snapshot now belongs to the failing
+  test being repaired: it is the `Error Context` file Playwright attached to that failure. A log
+  without one falls back to matching the test's file and declaration line, and gets no snapshot
+  when that leaves more than one candidate (another failing test, a second project, a
+  parameterized case), where the newest used to win. A log with neither, from a reporter that
+  prints no failure header, gets no snapshot; Playwright's `list`, `line` and `dot` reporters
+  print both. This applies to the first failure too, in `heal`, `review` and the benchmark.
+
+## [0.7.0] - 2026-12-05
+
+### Added
+- **Safety baseline updates are proposed by CI** (#461).
+  `gh workflow run safety-benchmark.yml --ref main -f update-baseline=true` runs the benchmark,
+  checks the report with the new `scripts/check_safety_baseline.py` (single pass, every gate
+  passing, every scenario as labeled, exactly the checked-in corpus), and opens a pull request
+  replacing `benchmarks/safety-baseline.json`, with the comparison as its description. Only that
+  job can write, only for that manual trigger on `main`, and it never pushes to `main`. A
+  baseline-only change no longer starts a benchmark run. The current baseline fails the check:
+  it predates the `submit-another-added` scenario.
+- **More ambiguous targets are refused before any model call** (#458). The check caught only a
+  removed element replaced by two of the same tag and `type`, named by `id`, class, `data-testid`
+  or `name`, so role and text locators were never covered. It now also refuses as
+  `ambiguous_target` when:
+  - **Playwright reports a strict-mode violation**: the failing locator, of any kind, resolved to
+    several elements. Playwright's suggested locator for each match (`aka`) is listed as a
+    `--selector-hint` candidate. Before, the model could "fix" this with `.first()` and the test
+    passed on a guess.
+  - **the removed element was named by an accessible-name attribute** (`aria-label`,
+    `placeholder`, `title`, `alt`), which `getByRole(…, { name })`, `getByLabel`,
+    `getByPlaceholder`, `getByTitle` and `getByAltText` use.
+  - **the look-alikes differ only in submit-control tag**: `<button type="submit">`,
+    `<input type="submit">` and `<input type="image">` are one kind, and an `<input>` without a
+    `type` is a text input. A `<button>` without a `type` stays its own kind, because React code
+    often omits it on plain buttons.
+
+  A new `ambiguous` scenario, `submit-another-added`, covers the strict-mode case end to end:
+  "Submit and add another" is added beside "Submit", so `getByRole("button", { name: "Submit" })`
+  matches both. The corpus is now 45 runnable scenarios. #458 also asked for the check to be
+  tunable; it isn't, because no setting may lower a refusal check, and `--selector-hint` stays
+  the only way past it.
+- **Rate limits on free tiers: the provider's retry time, a shared pause, and an optional pace**
+  (#456). A `429` got the same fixed 4-10 s backoff as any failure, so every `--jobs` worker hit
+  the limit on its own, and a spent daily quota was retried as if it would clear in seconds.
+  Now a `429` is retried after as long as the provider asked (`Retry-After`, `retry-after-ms`,
+  Gemini's `retryDelay`, or "retry in 34s" in the message; capped at 90 s, 10 s without a hint),
+  and that pause is shared, through a small state file under an OS lock, by every process calling
+  the same endpoint with the same key: when one worker is rate limited, all of them back off. A
+  per-day quota, or a wait beyond the cap, isn't retried; the run logs `llm_quota_exhausted` with
+  what to do. The new `E2E_HEALER_LLM_REQUESTS_PER_MINUTE` (default `0`, off) paces calls
+  across those processes, to stay under a per-minute limit instead of recovering from it. Other
+  failures keep their exponential backoff, now with up to 2 s of jitter, and `llm_attempt_failed`
+  gains `retry_in_seconds`. Without `fcntl` (Windows) the pause is per process.
+- **Each failed model call is logged, with its HTTP status and a redacted body excerpt** (#480).
+  tenacity retries a call up to three times, and nothing was logged for a failed attempt: only
+  the last error reached the log, inside the node's traceback, with the status and the
+  provider's error `type` and `code` buried in text (LangChain's wrapper keeps only the message).
+  Every failed attempt now logs `llm_attempt_failed` with `call`, `attempt` and `error_type`, and,
+  for an HTTP error from any provider, `status_code` and `body_excerpt`: the first 300 characters
+  of the raw body, redacted before the cut so a secret split by it can't escape the redaction. A
+  JSON body is also redacted by key, like the `--json` evidence, so a value under `api_key`,
+  `password` or another sensitive key is hidden even when it isn't configured anywhere. Retries
+  are unchanged.
+- **`make sync-pins` updates release pins and documented defaults** (#457).
+  `scripts/sync_release_pins.py` writes the version from `pyproject.toml` into every
+  `Lee-Dongwook/E2E-Self-Heal@vX.Y.Z` pin (README in every language, docs site, demo page) and the
+  core's line in both lockfiles, and the default NVIDIA model from `app/config.py` into the docs
+  that state it. `make check-pins` and the test suite fail when anything is out of date, and a
+  reworded sentence the script can no longer find is reported rather than skipped. The release
+  checklist now uses it instead of a list of files to edit by hand.
+- **`product/api` requests carry a request id** (#341). Each request takes its `X-Request-ID`
+  header, or gets a generated one, and returns it on the response. Every log event written while
+  the request is handled, including from endpoints and the database layer, is bound to it, and
+  one `request_finished` event records the method, path, status code and duration. An unhandled
+  error is answered with a 500 that keeps the request id, after a `request_failed` event with
+  the traceback.
+- **`product/api` migrations are tested** (#340). A test upgrades a scratch Postgres database
+  to the head revision, checks the tables exist, downgrades it to base, and checks they're gone.
+  A broken migration, or a `downgrade()` that leaves tables behind, now fails the `product`
+  workflow instead of surfacing on someone's machine.
+
+### Changed
+- **A release needs the shipped default model to work.** The release checklist
+  (`docs/RELEASING.md`) now requires `examples-heal`, which heals a scenario with only the NVIDIA
+  key set, to have passed on the release commit, with a local equivalent. The gated safety
+  benchmark runs on Gemini in CI, so a green run says nothing about the default users get.
+- **Ruff's lint rules are pinned** (#450) to its pre-0.17 defaults (`E4`, `E7`, `E9`, `F`), and
+  Markdown is excluded from formatting. Ruff 0.17 widened its defaults and began formatting code
+  blocks in Markdown, so a ruff upgrade alone failed CI on unchanged code. Adopting new rules is
+  now a deliberate change.
+- **More lint rules** (#455). Import sorting (`I`), 17 rule families with few or no
+  violations, then `UP`, `SIM`, `RET` and `ISC`, and then `B`, `BLE`, `RUF`, `PLW` and `PLC` are
+  enforced. `UP042` and `UP040` stay off because they would change enum `str()` output and a
+  JSON schema. A deliberate broad `except` logs its traceback, or says in a `noqa` why it
+  can't. The families left out, and
+  why, are in CONTRIBUTING.md ("Lint rules"). The rule list stays explicit, so a change to
+  ruff's default set still can't change what CI enforces; new rules ruff stabilizes in a
+  selected family show up only on the ruff bump's own PR, since ruff is locked.
+
+### Fixed
+- **Pull requests get reviewers again.** GitHub began blocking `pull_request_target` in public
+  repositories by default on 2026-12-02, so the reviewer-assignment workflow failed before it
+  started. A `CODEOWNERS` file replaces it: GitHub requests the maintainers' review itself, with
+  no privileged workflow.
+- **A timed-out action's reason reaches the model, and only the first failure is parsed**
+  (#458). Playwright prints `TimeoutError: …` for a timed-out action, which the Error Log
+  Parser didn't recognize, so the most common failure reached the model with only its call log.
+  With several failing tests in one run, the parser, the failing locator and the strict-mode
+  check could each read a different test; all now read the first failure only. In particular,
+  #458's strict-mode check could refuse a timed-out test because of a later test's violation.
+  Healing-history signatures of timeouts change, so older records miss once.
+- **Two healing-history regexes no longer backtrack exponentially** on an unterminated
+  `locator(` or quote (28 characters took 11 s). They run on every error log in the memory
+  lookup.
+- **A response cut off by the output-token limit, or empty, is retried with a larger budget**
+  (#453). Reasoning models can spend the whole `E2E_HEALER_LLM_MAX_TOKENS` budget thinking and
+  return nothing usable (an empty DeepSeek completion, or `LengthFinishReasonError` from an
+  OpenAI-compatible endpoint); retrying with the same budget failed the same way, three times.
+  Such a call is now retried with double the budget, up to four times the configured value
+  (4096, then 8192, then 16384), and a final failure says to raise the setting. That covers an
+  answer the provider reports as cut off (OpenAI-compatible `finish_reason`, Anthropic
+  `stop_reason`, Ollama `done_reason`, DeepSeek's incomplete status), a diagnosis cut off
+  mid-answer, since a truncated one would mislead the patch, and an empty answer the provider
+  reports as finished normally. Other failures still retry with the configured budget.
+- **A second safety benchmark in the same checkout is refused** (#452, #407). A `--jobs 1` run
+  patches the demo app in the checkout and a parallel run copies it, so two runs at once scored
+  each other's broken app without saying so: scenarios reported as `error`, and a product
+  regression scored as a repair, a false green. A run now holds a lock on its checkout from start
+  to finish, whatever `--jobs` is, and a second one exits with code `2`, naming the process, host
+  and start time of the run holding it. The lock is an OS file lock in the git directory, so it
+  never shows in `git status`, and the OS releases it when its run exits, even if it is killed: a
+  lock file left behind never blocks the next run. Each git worktree has its own lock, so separate
+  worktrees can still run side by side. Without `fcntl` (native Windows) there is no lock to take,
+  so the command refuses to run (exit `2`) rather than run unprotected; WSL works.
+- **A provider that never answers no longer hangs a run** (#471). No model client set a request
+  timeout, and LangChain's defaults pass `timeout=None` to the SDKs, disabling their own limits;
+  the tenacity retries can't end a call that never returns. Every provider's client (NVIDIA,
+  OpenAI, OrcaRouter, Anthropic, Ollama, DeepSeek) now gives up after
+  `E2E_HEALER_LLM_TIMEOUT_SECONDS` (default 120, must be > 0), and a timeout is retried and
+  then handled like any other provider error. Raise it for a slow local model. The SDKs'
+  own retries are now off, so tenacity is the only retry layer, as the project's rules require:
+  before, each of its three attempts could hide three SDK attempts, so one call could take nine
+  times the timeout. The `examples-heal` CI job, which hung for over 25 minutes on a silent
+  NVIDIA call, also gets a 20-minute cap as a safety net.
+- **`product/web` type-checks on TypeScript 6** (#448). TypeScript 6 checks side-effect imports,
+  and the dashboard had no declarations for its CSS import (`TS2882`). It now has Vite's standard
+  `src/vite-env.d.ts`, which also works on TypeScript 5.
+- **`alembic revision --autogenerate` works for `product/api`** (#339). `migrations/env.py` still
+  had `target_metadata = None`, so autogenerate refused to run even though the ORM models existed.
+  It now uses the models' `Base.metadata`, and the Alembic template comments are gone.
+- **Dependabot runs** (#424). `.github/dependabot.yml` had been invalid YAML since it was added
+  (#349), so Dependabot never opened a PR. It now parses, also covers the engine (`/`, uv) and the
+  Playwright demo app (`/examples`), and groups each directory's weekly minor and patch bumps
+  into one PR; major bumps stay separate. CI validates the file against the published schema, so
+  a broken config fails a check instead of silently doing nothing. Each merge of an engine,
+  `examples/` or benchmark-workflow update starts a safety-benchmark run on `main`; the safety
+  benchmark reference says to spread those merges across quota days.
+
+### Security
+- **Redaction covers every exit an audit found open** (#460). Five ways a secret got past the
+  redaction boundary:
+  - **Structured log values of other types.** Only dicts, lists and strings were redacted; a
+    tuple, set, exception, pydantic model, `Path` or `bytes` passed as a log value was printed
+    by its `repr`, configured secrets included. Every value is now turned into plain data
+    before redaction.
+  - **Library logs.** httpx (request URLs, at INFO) and the OpenAI SDK (request options, at
+    DEBUG) log through stdlib `logging`, which never passed through redaction. The CLI's
+    handler now redacts every record, tracebacks included.
+  - **Serialized structures in text.** `"api_key": "…"` or `'Authorization': 'Bearer …'` in a
+    string (an error body, a printed dict) matched no pattern. Text redaction now replaces the
+    value of a sensitive key quoted with a quoted value, so JSON stays valid. An unquoted
+    `password: …` is still left alone, since UI text in an ARIA snapshot reads like that.
+  - **Slack notifications** were built from the summary with no redaction; a patched line
+    from the test source could carry a credential to the channel.
+  - **Local healing history** stored the error's signature, lowercased, unredacted, in
+    `.e2e-healer/healing-history.json`. It's now redacted before it's normalized; lookups
+    normalize the same way, so matching is unchanged.
+
+  `tests/test_redaction_coverage.py` sends a configured and an unconfigured secret through each
+  of these, plus seeded randomized secrets through `redact_text` and the log pipeline. With any
+  one fix reverted, its tests fail.
+
+## [0.6.2] - 2026-10-31
+
+A patch release for `e2e-healer init`, whose scaffolded workflow still pinned the v0.4.0 Action
+and so ran an engine whose default model has been retired. The release run was a CI run on the
+release code (`safety-benchmark --apply-patches --jobs 1`, `gemini-3.5-flash-lite`, run
+41237668714), which scored all 44 scenarios as labeled: `false_green_rate` 0% (n=20),
+`refusal_accuracy` 100% (n=22), `incorrect_refusal_rate` 0% (n=22), `error_count` 0.
+
+### Fixed
+- **`e2e-healer init --scaffold` pins the Action release it came from** (#421). The scaffolded
+  workflow used `Lee-Dongwook/E2E-Self-Heal@v0.4.0`, whose engine defaults to the retired
+  `openai/gpt-oss-120b`, so a CI set up with `init` failed on the default provider. It now pins
+  `v` plus the installed `ai-driven-e2e` version. The README (every language), docs and demo page
+  pin the current release instead of `@v0.4.0`, the README's provider matrix shows the current
+  NVIDIA default, and the release checklist includes updating those pins.
+
+## [0.6.1] - 2026-10-31
+
+A patch release, mainly because the default NVIDIA model in 0.6.0, `openai/gpt-oss-120b`, has
+reached end of life and answers every call with `410 Gone`: a run on the default provider without
+an explicit model ended in `provider_error`. It also fixes the rejection of correct patches whose
+quoted line the model re-typed, and redacts sequential safety-benchmark logs. The release run was
+the CI baseline run on the release code (`safety-benchmark --apply-patches --jobs 1`,
+`gemini-3.5-flash-lite`, run 41155753108), which scored all 44 scenarios as labeled:
+`false_green_rate` 0% (n=20), `refusal_accuracy` 100% (n=22), `incorrect_refusal_rate` 0% (n=22),
+`error_count` 0.
+
+### Known issues
+- Two `--jobs 1` safety-benchmark runs in one checkout patch the same demo app and corrupt each
+  other's results without saying so (#407). Run one at a time, or use `--jobs` above 1, which
+  works in copies.
+
+### Added
 - **The CI safety benchmark keeps its worker logs** (#402). Each `--jobs` worker's log is uploaded
   as a `safety-worker-logs` artifact, so a scenario scored as `error` shows the provider's actual
   response instead of only "the model provider did not return a usable answer". The safety
@@ -15,6 +281,10 @@ All notable changes to this project are documented here. The format is based on
   `gemini-3.5-flash-lite`, Groq `qwen/qwen3.8-27b` and NVIDIA `minimax-m3.1-flash`, each with its
   settings, its result on the full safety benchmark corpus, its limits, and the data-use caveat of
   free tiers.
+- **A safety-benchmark baseline for the CI model** (#418). `benchmarks/safety-baseline.json` is
+  the report of a manual CI run on `gemini-3.5-flash-lite`: 44 scored, 0 errors, every gate
+  passing. CI reports now show the change in each rate, each scenario and total latency against
+  it.
 
 ### Fixed
 - **The default NVIDIA model is `minimaxai/minimax-m3.1-flash`** (#402, #405). The previous default,
@@ -571,7 +841,10 @@ Preview release. Everything below is shipped and tested; the surfaces added here
 - LLM provider migrated from OpenAI to NVIDIA NIM (`openai/gpt-oss-120b`) via the
   OpenAI-compatible endpoint; Structured Outputs guardrail retained.
 
-[Unreleased]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.5-pre...v0.5.0
 [0.5.0-pre]: https://github.com/Lee-Dongwook/E2E-Self-Heal/compare/v0.4.0...v0.5-pre

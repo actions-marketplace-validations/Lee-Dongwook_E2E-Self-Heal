@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import structlog
 
@@ -77,7 +77,7 @@ class ShadowReplayBridge:
         """Return the per-run bearer token used to authenticate bridge calls."""
         return self._token
 
-    def __enter__(self) -> "ShadowReplayBridge":
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 
@@ -90,7 +90,7 @@ class ShadowReplayBridge:
         bridge = self
 
         class ReplayHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 if not self._is_authorized():
                     self._send_json(403, {"error": "forbidden"})
                     return

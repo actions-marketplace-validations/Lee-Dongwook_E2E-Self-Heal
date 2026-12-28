@@ -4,7 +4,11 @@ Also covers the provider-agnostic factory: the right chat model is built from
 ``settings.llm_provider`` and a missing key fails loudly for key-requiring providers.
 """
 
-from typing import Any, TypedDict, cast
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, ClassVar, TypedDict, cast
 
 import pytest
 from langchain_anthropic import ChatAnthropic  # pyright: ignore[reportMissingImports]
@@ -15,7 +19,7 @@ from pydantic import SecretStr
 from app import llm
 from app.config import settings
 from app.nodes.diagnoser import diagnoser
-from app.schemas import DiagnosisVerdict
+from app.schemas import DiagnosisVerdict, PatchOutput
 from tests.factories import make_state
 
 
@@ -67,6 +71,137 @@ def test_orcarouter_missing_key_raises(monkeypatch):
 
     with pytest.raises(RuntimeError, match="E2E_HEALER_LLM_API_KEY"):
         llm._build_chat_model("orcarouter")
+
+
+def test_factory_builds_nodecode_openai_compatible_client(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "nodecode")
+    monkeypatch.setattr(settings, "llm_api_key", "sk-nc-test-key")
+    monkeypatch.setattr(settings, "llm_base_url", "https://api.nodecode.ai/v1")
+    monkeypatch.setattr(settings, "llm_model", "nodecode-cyber-v1")
+
+    model = llm._build_chat_model("nodecode")
+
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "nodecode-cyber-v1"
+    assert str(model.openai_api_base) == "https://api.nodecode.ai/v1"
+
+
+def test_nodecode_missing_key_raises(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "nodecode")
+    monkeypatch.setattr(settings, "llm_api_key", "")
+    monkeypatch.setattr(settings, "llm_model", "nodecode-cyber-v1")
+
+    with pytest.raises(RuntimeError, match="E2E_HEALER_LLM_API_KEY"):
+        llm._build_chat_model("nodecode")
+
+
+def test_factory_builds_hopscotch_openai_compatible_client(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "hopscotch")
+    monkeypatch.setattr(settings, "llm_api_key", "hopscotch-test-key")
+    monkeypatch.setattr(settings, "llm_base_url", "https://api.hopscotchlabs.ai/v1")
+    monkeypatch.setattr(settings, "llm_model", "z-ai/glm-5.3")
+
+    model = llm._build_chat_model("hopscotch")
+
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "z-ai/glm-5.3"
+    assert str(model.openai_api_base) == "https://api.hopscotchlabs.ai/v1"
+
+
+def test_hopscotch_missing_key_raises(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "hopscotch")
+    monkeypatch.setattr(settings, "llm_api_key", "")
+    monkeypatch.setattr(settings, "llm_model", "z-ai/glm-5.3")
+
+    with pytest.raises(RuntimeError, match="E2E_HEALER_LLM_API_KEY"):
+        llm._build_chat_model("hopscotch")
+
+
+def test_factory_builds_trustedrouter_openai_compatible_client(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "trustedrouter")
+    monkeypatch.setattr(settings, "llm_api_key", "trustedrouter-test-key")
+    monkeypatch.setattr(settings, "llm_base_url", "https://api.trustedrouter.com/v1")
+    monkeypatch.setattr(settings, "llm_model", "deepseek/deepseek-v4-flash")
+
+    model = llm._build_chat_model("trustedrouter")
+
+    assert isinstance(model, ChatOpenAI)
+    assert model.model_name == "deepseek/deepseek-v4-flash"
+    assert str(model.openai_api_base) == "https://api.trustedrouter.com/v1"
+    assert model.default_headers == {"X-Title": "e2e-healer"}
+
+
+def test_trustedrouter_missing_key_raises(monkeypatch):
+    monkeypatch.setattr(settings, "llm_provider", "trustedrouter")
+    monkeypatch.setattr(settings, "llm_api_key", "")
+    monkeypatch.setattr(settings, "llm_model", "deepseek/deepseek-v4-flash")
+
+    with pytest.raises(RuntimeError, match="E2E_HEALER_LLM_API_KEY"):
+        llm._build_chat_model("trustedrouter")
+
+
+@pytest.fixture
+def recorded_requests() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """A local OpenAI-compatible endpoint that records each request body and answers validly."""
+    bodies: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            answer = {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"instructions": []}'},
+                    }
+                ],
+            }
+            payload = json.dumps(answer).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/v1", bodies
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("provider", ["orcarouter", "nodecode", "hopscotch", "trustedrouter"])
+def test_openai_compatible_providers_send_a_strict_json_schema(
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_requests: tuple[str, list[dict[str, Any]]],
+    provider: str,
+) -> None:
+    # What the provider docs promise is what goes over the wire. A langchain-openai upgrade
+    # that changed its default structured-output method would change this request too.
+    base_url, bodies = recorded_requests
+    llm._get_client.cache_clear()
+    try:
+        monkeypatch.setattr(settings, "llm_provider", provider)
+        monkeypatch.setattr(settings, "llm_api_key", "test-key")
+        monkeypatch.setattr(settings, "llm_base_url", base_url)
+        monkeypatch.setattr(settings, "llm_model", "m")
+
+        llm._get_client().structured("system", "user", PatchOutput)
+    finally:
+        llm._get_client.cache_clear()
+
+    (body,) = bodies
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["response_format"]["json_schema"]["strict"] is True
 
 
 def test_factory_builds_anthropic_client(monkeypatch):
@@ -198,7 +333,7 @@ def test_openai_and_nvidia_use_strict_json_schema():
     result = client.structured("sys", "usr", llm.PatchOutput)
 
     assert isinstance(result, llm.PatchOutput)
-    assert captured == {"method": "json_schema", "strict": True}
+    assert captured == {"method": "json_schema", "strict": True, "include_raw": True}
 
 
 def test_structured_raises_on_none_parse():
@@ -273,6 +408,7 @@ def _make_deepseek_client(
         base_url="https://api.deepseek.com",
         model="deepseek-v4-flash",
         max_output_tokens=512,
+        timeout_seconds=30.0,
     )
     return client, fake_openai.responses
 
@@ -409,7 +545,11 @@ def test_structured_returns_validated_model():
 def test_extract_text_flattens_content_blocks():
     # Providers like Anthropic can return content as a list of blocks, not a plain string.
     class _FakeMessage:
-        content = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, "c"]
+        content: ClassVar[list[object]] = [
+            {"type": "text", "text": "a"},
+            {"type": "text", "text": "b"},
+            "c",
+        ]
 
     assert llm._extract_text(_FakeMessage()) == "abc"  # type: ignore[arg-type]
 
@@ -420,10 +560,12 @@ def test_extract_text_flattens_content_blocks():
 class _RecordingClient:
     """A stand-in LLMClient that returns canned, schema-valid results."""
 
-    def complete(self, _system_prompt: str, _user_prompt: str) -> str:
+    def complete(self, _system_prompt: str, _user_prompt: str, *, max_tokens=None) -> str:
         return "diagnosis"
 
-    def structured(self, _system_prompt: str, _user_prompt: str, schema: type) -> object:
+    def structured(
+        self, _system_prompt: str, _user_prompt: str, schema: type, *, max_tokens=None
+    ) -> object:
         if schema is llm.ReviewOutput:
             return llm.ReviewOutput(findings=[])
         if schema is llm.DiagnosisVerdictOutput:
@@ -491,6 +633,12 @@ def test_a_configured_secret_never_reaches_the_provider_request(monkeypatch):
         ("deepseek", "", "https://api.deepseek.com"),
         ("nvidia", "", "https://integrate.api.nvidia.com/v1"),
         ("orcarouter", "", "https://api.orcarouter.ai/v1"),
+        ("nodecode", "", "https://api.nodecode.ai/v1"),
+        ("nodecode", "https://proxy.example.com/v1", "https://proxy.example.com/v1"),
+        ("hopscotch", "", "https://api.hopscotchlabs.ai/v1"),
+        ("hopscotch", "https://proxy.example.com/v1", "https://proxy.example.com/v1"),
+        ("trustedrouter", "", "https://api.trustedrouter.com/v1"),
+        ("trustedrouter", "https://proxy.example.com/v1", "https://proxy.example.com/v1"),
     ],
 )
 def test_resolved_endpoint_reports_what_the_client_actually_uses(
@@ -508,8 +656,8 @@ def test_generate_patch_surfaces_client_error_for_retry_and_feedback(monkeypatch
         def structured(self, *_args, **_kwargs):
             raise ValueError("llm_returned_no_parsed_output")
 
-    monkeypatch.setattr(llm, "_get_client", lambda: _FailingClient())
+    monkeypatch.setattr(llm, "_get_client", _FailingClient)
 
-    undecorated = getattr(llm.generate_patch, "__wrapped__")  # bypass tenacity's backoff waits
+    undecorated = llm.generate_patch.__wrapped__  # bypass tenacity's backoff waits
     with pytest.raises(ValueError, match="llm_returned_no_parsed_output"):
         undecorated("sys", "usr")

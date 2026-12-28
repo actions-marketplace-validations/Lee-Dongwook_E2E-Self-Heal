@@ -25,6 +25,7 @@ to help — there's room for everyone here.
 - [Making your change](#making-your-change)
 - [Before you open a PR](#before-you-open-a-pr)
 - [Opening the pull request](#opening-the-pull-request)
+- [Working on `product/`](#working-on-product)
 - [Project conventions](#project-conventions)
 - [Architecture at a glance](#architecture-at-a-glance)
 - [Where to get help](#where-to-get-help)
@@ -155,6 +156,28 @@ Run `make help` to see every available task. Handy ones:
 | `make format` | Auto-format with ruff |
 | `make run ARGS="tests/example.spec.ts --log playwright.log"` | Run the healer locally |
 
+### Lint rules
+
+`[tool.ruff.lint] select` in `pyproject.toml` is an explicit list, so a change to ruff's
+default rule set never changes what CI enforces (#450). A family prefix such as `FURB` still
+includes rules ruff newly stabilizes in that family. Ruff is locked in `uv.lock`, so those only
+arrive with a ruff version bump, and that PR's `check` job shows them; fix them there, or add
+the new rule to `extend-ignore` with a comment saying why. Families were added in small steps
+(#455), each fixing its existing violations in the same PR:
+
+| Step | Families | Status |
+| --- | --- | --- |
+| 1 | `I` (import sorting), plus every family with no or a handful of violations: `ASYNC`, `C4`, `DTZ`, `EXE`, `FA`, `FLY`, `FURB`, `G`, `INT`, `LOG`, `PGH`, `PIE`, `PLE`, `PYI`, `T10`, `W`, `YTT` | done |
+| 2 | `UP`, `SIM`, `RET`, `ISC`: mostly mechanical. `UP042` and `UP040` are ignored because they change behaviour (enum `str()` output, the snapshot JSON schema); see `extend-ignore` | done |
+| 3 | `B`, `BLE`, `RUF`, `PLW`, `PLC`: each hit judged. A deliberate broad `except` (best-effort restore or history, a parser fallback) logs its traceback; one that can't (fail-closed logging, `doctor`, `init`'s report-and-exit, the benchmark scoring a crash as `ERROR`) carries a `noqa` saying why. `PLC0415` has no exemptions: every import is at the top of its file | done |
+
+Left out on purpose, so adding one later is its own PR: `S` (about 1,800 hits, almost all
+`assert` in tests and `subprocess` calls the sandbox already governs), `TRY` and `PLR` (style
+and complexity limits, about 180 each), `TC` (moving imports under `TYPE_CHECKING` conflicts
+with the imports-at-top rule), `PERF` (its only hits are `append` loops that read better than
+the comprehensions it asks for), and `PT`, `PTH`, `N` (style). `product/api` has its own ruff
+config, which already uses ruff's current defaults.
+
 ---
 
 ## Making your change
@@ -203,6 +226,26 @@ fix: handle empty git diff in preprocessor
 docs: clarify CI wrapper setup
 test: cover ambiguous-selector revert path
 ```
+
+---
+
+## Working on `product/`
+
+`product/` is the web product layer (FastAPI API in `product/api`, React app in `product/web`),
+separate from the core in `app/`. Setup and the run instructions are in
+[`product/README.md`](product/README.md), so they are not repeated here.
+
+To run the same checks as the "Checks" section there, use:
+
+```bash
+make product-check
+```
+
+It needs uv and pnpm, which the core's own `make check` does not, so it is not part of `make check`.
+
+The boundary to keep in mind: no repair logic in `product/`. Diagnosing or patching tests, and
+running Playwright or user code, stays in the core. The product only consumes the core's
+machine-readable output.
 
 ---
 

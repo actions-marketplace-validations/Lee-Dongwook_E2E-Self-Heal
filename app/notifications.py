@@ -1,15 +1,16 @@
-"""Slack notifier for heal outcomes (Issue #124)."""
+"""Slack notifier for heal outcomes."""
 
 import json
 import urllib.error
 import urllib.request
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import structlog
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.config import settings
 from app.schemas import HealResult, RepairSummary
+from app.shadow.redaction import redact_value
 
 logger = structlog.get_logger(__name__)
 
@@ -62,7 +63,6 @@ def _post_to_slack(payload: SlackPayload) -> None:
                     url, response.status, response.reason, response.headers, None
                 )
     except urllib.error.HTTPError as exc:
-        # Re-raise to trigger retry logic for transient errors
         raise exc
 
     # Log success without exposing the webhook URL
@@ -136,7 +136,8 @@ def notify_heal_outcome(summary: HealResult) -> None:
     if not settings.slack_webhook_url:
         return
 
-    payload = _build_payload(summary)
+    # Patched lines come from the test source, which may hard-code a credential.
+    payload = cast(SlackPayload, redact_value(_build_payload(summary)))
 
     try:
         _post_to_slack(payload)

@@ -25,11 +25,34 @@ existing setups need no changes.
 | `anthropic` | `ai-driven-e2e[anthropic]` | `E2E_HEALER_LLM_API_KEY` or `ANTHROPIC_API_KEY` | tool-use | No configurable endpoint; schema enforced through Claude tool-use. |
 | `ollama` | `ai-driven-e2e[ollama]` | none (local) | native JSON-schema `format` | Fully offline; default endpoint `http://localhost:11434`. |
 | `deepseek` | built-in | `E2E_HEALER_LLM_API_KEY` or `DEEPSEEK_API_KEY` | Responses API `json_schema` | Stateless Responses API; `deepseek-v4-flash` only at the default endpoint. |
-| `orcarouter` | built-in | `E2E_HEALER_LLM_API_KEY` or `ORCAROUTER_API_KEY` | LangChain default | Default endpoint `https://api.orcarouter.ai/v1`. |
+| `orcarouter` | built-in | `E2E_HEALER_LLM_API_KEY` or `ORCAROUTER_API_KEY` | strict `json_schema` (LangChain default) | Default endpoint `https://api.orcarouter.ai/v1`. |
+| `nodecode` | built-in | `E2E_HEALER_LLM_API_KEY` or `NODECODE_API_KEY` | strict `json_schema` (LangChain default) | [Nodecode Cyber v1](https://nodecode.ai/docs/cyber); defaults to `https://api.nodecode.ai/v1` and `nodecode-cyber-v1`. |
+| `hopscotch` | built-in | `E2E_HEALER_LLM_API_KEY` or `HOPSCOTCH_API_KEY` | strict `json_schema` (LangChain default) | [Hopscotch](https://docs.hopscotchlabs.ai/integrations/overview) LLM router; defaults to `https://api.hopscotchlabs.ai/v1` and `z-ai/glm-5.3`. |
+| `trustedrouter` | built-in | `E2E_HEALER_LLM_API_KEY` or `TRUSTEDROUTER_API_KEY` | strict `json_schema` (LangChain default) | [TrustedRouter](https://trustedrouter.com/docs?utm_source=e2e-healer) LLM router; defaults to `https://api.trustedrouter.com/v1` and `deepseek/deepseek-v4-flash`. |
 
 `E2E_HEALER_LLM_PROVIDER` is a closed set; any other value is rejected at load. On a
 structured-output parse failure the engine retries with tenacity, then falls back to the Patch
-Generator feedback loop, so a flaky JSON response never crashes a run.
+Generator feedback loop, so a flaky JSON response never crashes a run. Each provider request
+gives up after `E2E_HEALER_LLM_TIMEOUT_SECONDS` (default `120`) and is handled the same way, so
+a provider that never answers can't hang a run; raise it for a slow local model, such as
+Ollama on a CPU. A response cut off by the output limit (`E2E_HEALER_LLM_MAX_TOKENS`, which
+reasoning models can spend entirely on thinking), or an empty one, is retried with double the
+budget, up to four times the configured value; if it still fails, the error says to raise the
+setting. Every failed attempt logs a `llm_attempt_failed` warning with the attempt number and
+error type; when the provider answered with an HTTP error, it also has the `status_code` and a
+`body_excerpt`: the first 300 characters of the response body, redacted before it is cut. A JSON
+body is redacted by key as well, so a value under `api_key`, `password` or another sensitive key
+is hidden even if it isn't configured.
+
+A `429` (rate limited) is retried after as long as the provider asked: its `Retry-After` header,
+or on Gemini the `retryDelay` in the body, capped at 90 seconds; without a hint, 10 seconds. The
+pause is shared by every process calling the same endpoint with the same key (all `--jobs`
+workers, or two runs on one machine), so when one is rate limited, they all back off. A `429`
+that waiting won't clear within the run (a per-day quota, or a wait beyond the cap) isn't retried:
+the run logs `llm_quota_exhausted`, and that call ends as a provider error. To stay under a
+per-minute limit instead of recovering from it, set `E2E_HEALER_LLM_REQUESTS_PER_MINUTE` (default
+`0`, no limit): calls then start at most that often, across all those processes. Other failures
+back off exponentially (4-10 seconds) with up to 2 seconds of random jitter.
 
 ## Choosing where the evidence goes
 
@@ -75,7 +98,7 @@ DNS lookup, so a hostname that resolves to a private address is reported as `rem
 
 ### Hosted providers
 
-`openai`, `anthropic`, `deepseek` and `orcarouter` send evidence to a third-party endpoint. Use
+`openai`, `anthropic`, `deepseek`, `orcarouter`, `nodecode`, `hopscotch` and `trustedrouter` send evidence to a third-party endpoint. Use
 them when that is intended, and configure the redaction boundary below for any value that must
 not leave the machine.
 
@@ -84,7 +107,9 @@ not leave the machine.
 These free tiers were measured with the full [safety benchmark](safety-benchmark) corpus
 (`--apply-patches --jobs 1`, one run each) in October 2026. Free limits change without notice, and
 each provider shows your current ones only in its console. Run one scenario at a time on any of
-them (`--jobs 1`): their per-minute limits reject parallel runs.
+them (`--jobs 1`): their per-minute limits reject parallel runs. With `--jobs` above 1, set
+`E2E_HEALER_LLM_REQUESTS_PER_MINUTE` to the tier's per-minute limit (15 on Gemini) so the workers
+share it.
 
 | Model | Result | Limits |
 | --- | --- | --- |
@@ -146,7 +171,9 @@ Rules, enforced at load:
 - Commas separate entries, so a secret containing a comma cannot be configured this way.
 - The placeholder `[REDACTED]` is never treated as a value to replace.
 
-Configured values are replaced in every prompt, in the `--json` evidence, and in structured logs.
+Configured values are replaced in every prompt, in the `--json` evidence, in every log line
+(including what libraries such as httpx log), in the Slack notification, and in the error
+signature saved to local healing history.
 Secrets are never written to the JSON result, and `evidence.provenance.redaction_applied` /
 `redaction_count` record whether the boundary replaced anything. See
 [the data boundary](../safety/data-boundary) for the threat model and its limits.
@@ -198,5 +225,11 @@ Secrets are never written to the JSON result, and `evidence.provenance.redaction
 | `E2E_HEALER_NVIDIA_MAX_TOKENS` | `4096` | Legacy token cap. |
 | `ORCAROUTER_API_KEY` | — | OrcaRouter key, used when the provider is `orcarouter`. |
 | `ORCAROUTER_BASE_URL` | `https://api.orcarouter.ai/v1` | OrcaRouter endpoint. |
+| `HOPSCOTCH_API_KEY` | (none) | Hopscotch key, used when the provider is `hopscotch`. |
+| `HOPSCOTCH_BASE_URL` | `https://api.hopscotchlabs.ai/v1` | Hopscotch endpoint. |
+| `HOPSCOTCH_MODEL` | `z-ai/glm-5.3` | Hopscotch default model. |
+| `TRUSTEDROUTER_API_KEY` | (none) | TrustedRouter key, used when the provider is `trustedrouter`. |
+| `TRUSTEDROUTER_BASE_URL` | `https://api.trustedrouter.com/v1` | TrustedRouter endpoint. |
+| `TRUSTEDROUTER_MODEL` | `deepseek/deepseek-v4-flash` | TrustedRouter default model. |
 
 Generic `E2E_HEALER_LLM_*` values take precedence over the provider-specific ones.

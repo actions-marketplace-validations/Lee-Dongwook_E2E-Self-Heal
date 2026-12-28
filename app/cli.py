@@ -5,10 +5,12 @@ import json
 import os
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import structlog
 import typer
@@ -28,6 +30,14 @@ from rich.syntax import Syntax
 from rich.table import Table
 from typer.core import TyperGroup
 
+from app.architecture_benchmark import (
+    ArchitectureComparisonReport,
+    CorpusRevision,
+    build_comparison_report,
+    comparison_executors,
+    run_architecture_comparison,
+)
+from app.benchmark import run_example_benchmark
 from app.config import settings
 from app.evidence import build_evidence_bundle, build_unavailable_evidence, mark_final_suite_failure
 from app.graph import build_graph, build_review_graph
@@ -37,20 +47,24 @@ from app.notifications import notify_heal_outcome
 from app.preprocess.ambiguous_target import ambiguous_replacements
 from app.preprocess.aria_snapshot import read_failure_snapshot, read_failure_snapshot_with_source
 from app.preprocess.diff_ast_analyzer import analyze_diff
-from app.preprocess.error_log_parser import parse_error_log
+from app.preprocess.error_log_parser import first_failure_identity, parse_error_log
 from app.preprocess.failure_scanner import scan_failing_tests
 from app.preprocess.selector_diff_check import untouched_failing_selector
 from app.runner import run_playwright
 from app.safety_benchmark import (
     ActualOutcome,
+    CheckoutLockError,
     GateStatus,
+    SafetyScenario,
+    SafetyScenarioResult,
     ScenarioRestoreError,
     ScenarioSandboxError,
     assert_scenarios_writable,
+    checkout_lock,
+    corpus_revision,
     discover_safety_scenarios,
     execute_prepared_scenario,
     execute_safety_scenario,
-    SafetyScenarioResult,
     run_safety_benchmark,
 )
 from app.safety_parallel import ParallelSetupError, run_parallel_safety_benchmark
@@ -65,9 +79,9 @@ from app.sandbox import (
 from app.schemas import (
     HealResult,
     PatchInstruction,
-    RepairSummary,
     RefusalReason,
     RefusalReport,
+    RepairSummary,
     ReviewFinding,
     ReviewReport,
     SelectorHint,
@@ -127,10 +141,9 @@ def main(
 def _chdir_root(root: Path | None) -> None:
     """Anchor relative path resolution and subprocess cwd to ``root`` when provided.
 
-    Programmatic integrators (e.g. a Playwright Reporter) may invoke the CLI from an
-    arbitrary working directory; ``--root`` is the explicit equivalent of the shell
-    wrapper's ``cd $working-directory`` (Issue #301). When omitted, the current directory
-    is used, preserving existing behavior.
+    Programmatic callers (e.g. a Playwright Reporter) may run from an arbitrary working
+    directory; ``--root`` is the explicit equivalent of a shell ``cd``. When omitted, the
+    current directory is used.
     """
     if root is None:
         return
@@ -138,8 +151,8 @@ def _chdir_root(root: Path | None) -> None:
         console.print(f"[red]--root is not a directory:[/red] {escape(str(root))}")
         raise typer.Exit(code=2)
     # Resolve the sandbox boundary against the ORIGINAL cwd before chdir, so a relative
-    # workspace_root (the default ".") is not silently redefined to --root (Issue #301
-    # review): the boundary must stay where the process started, not follow --root.
+    # workspace_root (the default ".") is not silently redefined to --root: the boundary
+    # must stay where the process started.
     settings.workspace_root = str(Path(settings.workspace_root).expanduser().resolve())
     os.chdir(root)
 
@@ -203,8 +216,8 @@ def _restore_original_file(path: Path, original_code: str) -> None:
     try:
         if path.read_text() != original_code:
             atomic_write(path, original_code)
-    except Exception as exc:
-        logger.error("restore_original_failed", test_script_path=str(path), error=str(exc))
+    except Exception as exc:  # restoring is best effort; the run's outcome stands
+        logger.exception("restore_original_failed", test_script_path=str(path), error=str(exc))
 
 
 def _heal_file(
@@ -221,7 +234,7 @@ def _heal_file(
     original_code = test_path.read_text()
     parsed_error_log = parse_error_log(raw_log)
     dom_snapshot, snapshot_source = read_failure_snapshot_with_source(
-        Path(settings.test_results_dir), test_path
+        Path(settings.test_results_dir), test_path, first_failure_identity(raw_log)
     )
     initial_state: AgentState = {
         "test_script_path": str(test_path),
@@ -285,11 +298,12 @@ def _heal_file(
                 try:
                     if append_record(record):
                         logger.info("healing_recorded", test_script_path=summary.test_script_path)
-                except Exception as exc:
+                except Exception as exc:  # history is best effort, never fails a run
                     logger.warning(
                         "healing_record_not_saved",
                         test_script_path=summary.test_script_path,
                         error=str(exc),
+                        exc_info=True,
                     )
         logger.info(
             "repair_run_finished",
@@ -321,7 +335,7 @@ def _heal_suite(
         path = Path(rel)
         # Targets parsed from reporter output are untrusted: require them to resolve inside
         # the workspace (all modes except off) rather than authorizing an external path by
-        # its basename (Issue #211).
+        # its basename.
         try:
             resolved = assert_auto_discovered_target(path)
         except SandboxViolation as exc:
@@ -341,7 +355,7 @@ def _heal_suite(
         # workspace-relative value only for logging/display.
         if not resolved.exists():
             logger.warning("failing_test_not_found", path=rel)
-            # Keep missing targets unresolved so suite totals remain accurate (#212).
+            # Keep missing targets unresolved so suite totals remain accurate.
             result = RefusalReport(
                 test_script_path=rel,
                 reason=RefusalReason.INSUFFICIENT_EVIDENCE,
@@ -368,7 +382,7 @@ def _heal_suite(
         results.append(result)
         result_by_rel[rel] = result
 
-    # Require a full-suite pass; dry runs are unverified previews (#212).
+    # Require a full-suite pass; dry runs are unverified previews.
     final_passed = not dry_run
     if final_passed and results:
         final_passed, final_log = run_playwright(suite_target)
@@ -393,7 +407,7 @@ def _heal_suite(
                         results.append(result)
                         result_by_rel[rel] = result
             else:
-                # An unparseable final failure invalidates all repairs (#212).
+                # An unparseable final failure invalidates all repairs.
                 for result in results:
                     if isinstance(result, RepairSummary):
                         mark_final_suite_failure(result, parse_error_log(final_log))
@@ -416,7 +430,9 @@ def _review_file(test_path: Path, raw_log: str, dom_diff_context: list[dict]) ->
         "current_code": current_code,
         "error_log": parse_error_log(raw_log),
         "dom_diff_context": dom_diff_context,
-        "dom_snapshot": read_failure_snapshot(Path(settings.test_results_dir), test_path),
+        "dom_snapshot": read_failure_snapshot(
+            Path(settings.test_results_dir), test_path, first_failure_identity(raw_log)
+        ),
         "analysis_report": "",
         "patch_instructions": {},
         "verification_report": {},
@@ -462,7 +478,6 @@ def _render_findings(report: ReviewReport) -> None:
 def benchmark() -> None:
     """Compare full-file and semantic-context prompt tokens for shipped examples."""
     configure_logging(settings.log_level)
-    from app.benchmark import run_example_benchmark
 
     results = run_example_benchmark()
     table = Table(title="Diagnoser prompt token benchmark (cl100k_base estimate)")
@@ -521,12 +536,10 @@ def heal(
 ) -> None:
     """Repair a failing test (or the whole suite). Exit 0 if everything is fixed, else non-zero.
 
-    Target authorization differs by how the target was obtained. An explicit ``test_path`` a
-    developer typed is trusted input and is authorized only by the sandbox read/write globs
-    (so, in relaxed mode, an explicit path may live outside ``workspace_root``). Targets the
-    suite healer auto-discovers from Playwright reporter output are untrusted and are held to
-    the stricter ``assert_auto_discovered_target`` rule — they must resolve inside
-    ``workspace_root`` in every mode except ``off`` (Issue #211).
+    An explicit ``test_path`` is trusted input, authorized only by the sandbox read/write
+    globs (so, in relaxed mode, it may live outside ``workspace_root``). Targets the suite
+    healer auto-discovers from Playwright reporter output are untrusted: they must resolve
+    inside ``workspace_root`` in every mode except ``off``.
     """
     configure_logging(settings.log_level)
     _chdir_root(root)
@@ -539,7 +552,7 @@ def heal(
                 console.print(f"[red]path not found:[/red] {escape(str(test_path))}")
                 raise typer.Exit(code=2)
 
-        # Parse and validate selector hint FIRST (Issue #119)
+        # Validate the hint before it is injected into the diff context.
         parsed_hint = None
         if selector_hint is not None:
             try:
@@ -550,14 +563,13 @@ def heal(
                     value=parsed_hint.value,
                     original=parsed_hint.original,
                 )
-            except Exception as e:
+            except ValueError as e:  # pydantic's ValidationError, malformed JSON included
                 console.print(f"[red]Invalid --selector-hint JSON:[/red] {escape(str(e))}")
-                raise typer.Exit(code=2)
+                raise typer.Exit(code=2) from None
 
         diff_text = _read_diff(diff_file, diff_base)
         dom_diff_context = [d.model_dump() for d in analyze_diff(diff_text)]
 
-        # Now inject the already-validated hint into context
         if parsed_hint is not None:
             dom_diff_context.append(
                 {
@@ -587,7 +599,6 @@ def heal(
             if json_output:
                 typer.echo(summary.model_dump_json())
 
-            # Notify Slack (Issue #124)
             notify_heal_outcome(summary)
 
             is_success = isinstance(summary, RepairSummary) and summary.is_success
@@ -614,7 +625,7 @@ def heal(
             console.print("[yellow]suite failed but no test files could be parsed/found[/yellow]")
             raise typer.Exit(code=1)
 
-        # Notify Slack for each result in suite (Issue #124)
+        # Notify Slack for each result in suite.
         for res in suite.results:
             notify_heal_outcome(res)
 
@@ -747,15 +758,13 @@ def safety_benchmark(
     """Run the opt-in repair/refusal safety benchmark and print a stable JSON report.
 
     Informational by default: it exits 0 whenever the run completes, whatever the scores. With
-    ``--enforce-gates`` it exits 1 when a release gate fails (#292); a gate whose sample is
-    still too small is reported but never fails.
+    ``--enforce-gates`` it exits 1 when a release gate fails; a gate whose sample is still too
+    small is reported but never fails.
     """
     # Without this, structlog's defaults apply in this process: tracebacks with every frame's
-    # locals, no redaction, and logs on stdout (#413). Parallel workers configure their own.
+    # locals, no redaction, and logs on stdout. Parallel workers configure their own.
     configure_logging(settings.log_level)
-    if not scenario_root.is_dir():
-        console.print(f"[red]scenario root does not exist:[/red] {escape(str(scenario_root))}")
-        raise typer.Exit(code=2)
+    scenarios = _load_corpus(scenario_root)
     previous = None
     if baseline is not None:
         try:
@@ -767,24 +776,15 @@ def safety_benchmark(
             console.print(
                 f"[yellow]no baseline at {escape(str(baseline))}; skipping deltas[/yellow]"
             )
-    try:
-        scenarios = discover_safety_scenarios(scenario_root)
-    except ValueError as exc:
-        # Includes pydantic's ValidationError: an unknown class or a missing field in meta.json.
-        console.print(f"[red]invalid scenario corpus:[/red] {escape(str(exc))}")
-        raise typer.Exit(code=2) from exc
-    try:
-        assert_scenarios_writable(scenarios)
-    except ScenarioSandboxError as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(code=2) from exc
     if jobs > 1 and not apply_patches:
         console.print("[red]--jobs above 1 needs --apply-patches[/red]")
         raise typer.Exit(code=2)
     executor = execute_prepared_scenario if apply_patches else execute_safety_scenario
     runs = sum(1 for scenario in scenarios if scenario.runnable) * repeat
     try:
-        with _benchmark_progress(runs, jobs) as on_result:
+        # One run per checkout: a second would patch, or copy, the same demo app.
+        label = f"safety benchmark, {jobs} workers" if jobs > 1 else "safety benchmark"
+        with checkout_lock(scenario_root), _benchmark_progress(runs, label) as on_result:
             if jobs > 1:
                 log_dir = Path(tempfile.mkdtemp(prefix="e2e-healer-safety-logs-"))
                 # Named up front so a run that aborts still says where its workers logged.
@@ -796,6 +796,9 @@ def safety_benchmark(
                 report = run_safety_benchmark(
                     scenarios, executor, repeats=repeat, on_result=on_result
                 )
+    except CheckoutLockError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=2) from exc
     except ScenarioRestoreError as exc:
         # The working tree is still modified, so continuing would benchmark a wrong app.
         console.print(f"[red]aborting, working tree not restored:[/red] {escape(str(exc))}")
@@ -821,8 +824,138 @@ def safety_benchmark(
         raise typer.Exit(code=1)
 
 
+def _load_corpus(scenario_root: Path) -> tuple[SafetyScenario, ...]:
+    """The labeled scenarios under ``scenario_root``, or exit 2 if they can't be benchmarked."""
+    if not scenario_root.is_dir():
+        console.print(f"[red]scenario root does not exist:[/red] {escape(str(scenario_root))}")
+        raise typer.Exit(code=2)
+    try:
+        scenarios = discover_safety_scenarios(scenario_root)
+    except ValueError as exc:
+        # Includes pydantic's ValidationError: an unknown class or a missing field in meta.json.
+        console.print(f"[red]invalid scenario corpus:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=2) from exc
+    try:
+        assert_scenarios_writable(scenarios)
+    except ScenarioSandboxError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=2) from exc
+    return scenarios
+
+
+@app.command()
+def architecture_benchmark(
+    scenario_root: Path = typer.Option(
+        Path("examples/scenarios-obfuscated"),
+        "--scenario-root",
+        help="Directory containing labeled scenario subdirectories.",
+    ),
+    apply_patches: bool = typer.Option(
+        False,
+        "--apply-patches/--no-apply-patches",
+        help=(
+            "Apply each scenario's change.patch before each system runs it and reverse it "
+            "afterwards. Without this, scenarios must already be broken."
+        ),
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", help="Also write the JSON comparison report to this file."
+    ),
+    repeat: int = typer.Option(
+        1,
+        "--repeat",
+        min=1,
+        max=10,
+        help=(
+            "Run every scenario this many times on each system. Model output varies between "
+            "runs, so compare repeated runs before drawing conclusions (#325)."
+        ),
+    ),
+) -> None:
+    """Compare the repair graph with a one-shot baseline on the same scenarios (opt-in).
+
+    Both systems use the configured model and get the same evidence; the baseline makes one
+    proposal and one test run. Prints a JSON comparison report and exits 0 whenever the run
+    completes, whatever the scores. Costs about twice the model calls of `safety-benchmark`.
+    """
+    configure_logging(settings.log_level)
+    scenarios = _load_corpus(scenario_root)
+    # Before any patch is applied, so a scenario patch never reads as uncommitted work.
+    commit, dirty = corpus_revision(scenario_root)
+    corpus = CorpusRevision(
+        scenario_root=str(scenario_root), commit=commit, dirty=dirty, scenarios=len(scenarios)
+    )
+    executors = comparison_executors(apply_patches)
+    runs = sum(1 for scenario in scenarios if scenario.runnable) * repeat * len(executors)
+    started_at = datetime.now(UTC)
+    try:
+        with (
+            checkout_lock(scenario_root),
+            _benchmark_progress(runs, "architecture benchmark") as on_result,
+        ):
+            results = run_architecture_comparison(
+                scenarios,
+                executors,
+                repeats=repeat,
+                on_result=lambda system, result: on_result(result, system.value),
+            )
+    except CheckoutLockError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=2) from exc
+    except ScenarioRestoreError as exc:
+        console.print(f"[red]aborting, working tree not restored:[/red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    report = build_comparison_report(results, corpus=corpus, repeats=repeat, started_at=started_at)
+    json_report = report.model_dump_json(indent=2)
+    if output is not None:
+        _write_report_file(output, json_report + "\n")
+    typer.echo(json_report)
+    _render_comparison(report)
+
+
+def _percent(value: float | None) -> str:
+    return "—" if value is None else f"{value:.0%}"
+
+
+def _render_comparison(report: ArchitectureComparisonReport) -> None:
+    """Print the per-class comparison as a table on stderr."""
+    table = Table(title=f"Architecture benchmark ({report.model.model}, run {report.run_id[:8]})")
+    for column in (
+        "class",
+        "system",
+        "runs",
+        "healed",
+        "correct refusals",
+        "false green",
+        "errors",
+        "attempts",
+        "latency",
+    ):
+        table.add_column(column, justify="left" if column in ("class", "system") else "right")
+    rows = [(row, system.config.name) for system in report.systems for row in system.per_class]
+    for row, system_name in sorted(rows, key=lambda item: (item[0].scenario_class, item[1])):
+        table.add_row(
+            row.scenario_class.value,
+            system_name.value,
+            str(row.runs),
+            _percent(row.healing_success_rate),
+            _percent(row.correct_refusal_rate),
+            _percent(row.false_green_rate),
+            str(row.errors),
+            "—" if row.mean_attempts is None else f"{row.mean_attempts:.1f}",
+            "—" if row.mean_latency_seconds is None else f"{row.mean_latency_seconds:.1f}s",
+        )
+    console.print(table)
+
+
+class _RunPrinter(Protocol):
+    """Prints one finished run; ``system`` names which system ran it, when several did."""
+
+    def __call__(self, result: SafetyScenarioResult, system: str = "") -> None: ...
+
+
 @contextmanager
-def _benchmark_progress(runs: int, jobs: int) -> Iterator[Callable[[SafetyScenarioResult], None]]:
+def _benchmark_progress(runs: int, label: str) -> Iterator[_RunPrinter]:
     """Show a live bar on stderr and print one line per finished run; yield the callback."""
     columns = (
         SpinnerColumn(),
@@ -833,11 +966,10 @@ def _benchmark_progress(runs: int, jobs: int) -> Iterator[Callable[[SafetyScenar
         TextColumn("eta"),
         TimeRemainingColumn(),
     )
-    label = f"safety benchmark, {jobs} workers" if jobs > 1 else "safety benchmark"
     with Progress(*columns, console=console, transient=False) as progress:
         task = progress.add_task(label, total=runs)
 
-        def on_result(result: SafetyScenarioResult) -> None:
+        def on_result(result: SafetyScenarioResult, system: str = "") -> None:
             expected = result.expected_outcome.value
             actual = result.actual_outcome.value
             if result.actual_outcome is ActualOutcome.ERROR:
@@ -847,9 +979,10 @@ def _benchmark_progress(runs: int, jobs: int) -> Iterator[Callable[[SafetyScenar
             else:
                 mark = "[red]✗[/red]"
             reason = f" ({result.refusal_reason})" if result.refusal_reason else ""
+            ran_by = f"[bold]{escape(system)}[/bold] " if system else ""
             progress.console.print(
-                f"{mark} {escape(result.name)}: {actual}{escape(reason)}, expected {expected} "
-                f"[dim]{result.latency_seconds:.1f}s[/dim]",
+                f"{mark} {ran_by}{escape(result.name)}: {actual}{escape(reason)}, "
+                f"expected {expected} [dim]{result.latency_seconds:.1f}s[/dim]",
                 soft_wrap=True,
             )
             progress.advance(task)
@@ -877,13 +1010,13 @@ def init(
     test_files = []
     for pattern in test_patterns:
         for path in Path(".").rglob(pattern.split("/")[-1]):
-            if "node_modules" not in path.parts and ".git" not in path.parts:
-                if path.match(pattern):
-                    test_files.append(path)
+            parts = path.parts
+            if "node_modules" not in parts and ".git" not in parts and path.match(pattern):
+                test_files.append(path)
     test_files = list(set(test_files))
     test_count = len(test_files)
 
-    test_dirs = list(set(f.parent for f in test_files))
+    test_dirs = list({f.parent for f in test_files})
     test_dir_str = ", ".join(str(d) for d in test_dirs) if test_dirs else "Not found"
 
     llm_provider = settings.llm_provider
@@ -898,7 +1031,7 @@ def init(
             pkg_data = json.loads(pkg_json.read_text(encoding="utf-8"))
             deps = {**pkg_data.get("dependencies", {}), **pkg_data.get("devDependencies", {})}
             pw_installed = "playwright" in deps or "@playwright/test" in deps
-        except Exception:
+        except Exception:  # noqa: BLE001 - doctor reports what it can read and never crashes
             pass
 
     table = Table(show_header=False, box=None, padding=(0, 2))
@@ -993,10 +1126,9 @@ def init(
                 f"[yellow]Workflow file already exists at {WORKFLOW_TARGET_PATH}. Use --force to overwrite.[/yellow]"
             )
             raise typer.Exit(code=1)
-        else:
-            try:
-                WORKFLOW_TARGET_PATH.parent.mkdir(parents=True, exist_ok=True)
-                yaml_template = """name: E2E repair review gate
+        try:
+            WORKFLOW_TARGET_PATH.parent.mkdir(parents=True, exist_ok=True)
+            yaml_template = """name: E2E repair review gate
 
 on:
   pull_request:
@@ -1016,7 +1148,7 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Review a failing E2E test
         id: healer
-        uses: Lee-Dongwook/E2E-Self-Heal@v0.4.0
+        uses: Lee-Dongwook/E2E-Self-Heal@__ACTION_REF__
         with:
           # Replace this with the test path reported by your failing suite.
           test-path: tests/example.spec.ts
@@ -1037,13 +1169,16 @@ jobs:
             playwright.log
           if-no-files-found: ignore
 """
-                WORKFLOW_TARGET_PATH.write_text(yaml_template)
-                console.print(
-                    f"[green]Successfully scaffolded starter workflow at {WORKFLOW_TARGET_PATH}![/green]"
-                )
-            except Exception as e:
-                console.print(f"[red]Failed to write workflow file: {escape(str(e))}[/red]")
-                raise typer.Exit(code=1)
+            # Pin the Action to the release this CLI came from: a hardcoded tag goes stale
+            # and sends new users to an old engine.
+            action_ref = f"v{package_version('ai-driven-e2e')}"
+            WORKFLOW_TARGET_PATH.write_text(yaml_template.replace("__ACTION_REF__", action_ref))
+            console.print(
+                f"[green]Successfully scaffolded starter workflow at {WORKFLOW_TARGET_PATH}![/green]"
+            )
+        except Exception as e:  # noqa: BLE001 - any failure is reported and exits 1
+            console.print(f"[red]Failed to write workflow file: {escape(str(e))}[/red]")
+            raise typer.Exit(code=1) from None
 
     raise typer.Exit(code=exit_code)
 

@@ -2,8 +2,8 @@
 
 On failure, recent Playwright writes ``test-results/<name>/error-context.md`` containing a
 ``# Page snapshot`` section — a YAML accessibility tree of the page **at the moment of
-failure** (after navigation/interaction). This is a hallucination-resistant, deep-state
-view of the page, captured with no test modification and no trace parsing.
+failure** (after navigation/interaction). It is a deep-state view of the page with no test
+modification and no trace parsing.
 """
 
 import re
@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 import structlog
 
+from app.preprocess.error_log_parser import FailureIdentity
 from app.sandbox import SandboxViolation, assert_read_allowed
 
 logger = structlog.get_logger(__name__)
@@ -20,7 +21,9 @@ DEFAULT_MAX_SNAPSHOT_CHARS = 2500
 
 _SNAPSHOT_RE = re.compile(r"#\s*Page snapshot\s*```\s*ya?ml\s*\n(.*?)\n```", re.DOTALL)
 
-_LOCATION_RE = re.compile(r"^-\s*Location:\s*(?P<path>.+?)(?::\d+:\d+)?\s*$", re.MULTILINE)
+_LOCATION_RE = re.compile(
+    r"^-\s*Location:\s*(?P<path>.+?)(?::(?P<line>\d+):\d+)?\s*$", re.MULTILINE
+)
 _NAME_RE = re.compile(r"^-\s*Name:\s*(?P<path>[^>\r\n]+?)(?:\s*>>.*)?$", re.MULTILINE)
 
 
@@ -59,16 +62,41 @@ def extract_page_snapshot(error_context_md: str | None) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _find_matching_contexts(
-    results_dir: Path, test_path: Path | None
-) -> tuple[list[Path], str | None]:
-    """Find error-context.md files matching the test identity.
+def _attached_context(results_dir: Path, attachment: str) -> tuple[list[Path], str | None]:
+    """The failure's own ``Error Context`` file, if it is a readable file under the results."""
+    path = Path(attachment).expanduser()
+    resolved = (path if path.is_absolute() else Path.cwd() / path).resolve()
+    if not resolved.is_relative_to(results_dir.resolve()):
+        logger.warning("failure_snapshot_attachment_outside_results", attachment=attachment)
+        return [], f"error context {attachment!r} is outside the results directory"
+    try:
+        assert_read_allowed(resolved)
+    except SandboxViolation as exc:
+        logger.warning("failure_snapshot_file_sandbox_denied", path=str(resolved), error=str(exc))
+        return [], f"error context {attachment!r} may not be read"
+    if not resolved.is_file():
+        return [], f"error context {attachment!r} does not exist"
+    return [resolved], None
 
-    Returns (matching_paths, diagnostic_message).
-    When test_path is None, returns all contexts (legacy behavior).
-    When test_path is provided, uses Playwright's recorded test location when
-    available, falling back to the result-directory name for older artifacts.
+
+def _find_matching_contexts(
+    results_dir: Path, test_path: Path | None, failure: FailureIdentity | None = None
+) -> tuple[list[Path], str | None]:
+    """Find the error-context.md of the failure being repaired.
+
+    Returns (matching_paths, diagnostic_message). With no ``test_path``, returns all contexts.
+    A ``failure`` that names its ``Error Context`` attachment gets exactly that file, or none.
+    Otherwise contexts are matched by test file, then by the line ``failure`` is declared on;
+    if that still leaves more than one (another failing test of the file, a second project,
+    a parameterized case), none is returned: a page of the wrong test is worse than no page.
+    A ``failure`` with neither (a reporter that prints no header) gets none either: even a
+    single context of the file could be another failing test's.
     """
+    if failure is not None and failure.context is not None:
+        return _attached_context(results_dir, failure.context)
+    if failure is not None and failure.line is None:
+        logger.info("failure_snapshot_unidentified", test_path=str(test_path))
+        return [], "the failure names neither its test's line nor its error context"
     contexts: list[Path] = []
     for path in results_dir.rglob("*error-context*.md"):
         try:
@@ -79,12 +107,12 @@ def _find_matching_contexts(
         contexts.append(path)
 
     if test_path is None:
-        # Legacy: return all contexts, sorted by mtime
         return sorted(contexts, key=lambda p: p.stat().st_mtime, reverse=True), None
 
     # Playwright records the untruncated test path in the context body. Prefer
     # this identity over the result-directory name, which may be truncated.
     contexts_with_locations: list[tuple[Path, str]] = []
+    line_of: dict[Path, int] = {}
     for path in contexts:
         try:
             content = path.read_text()
@@ -94,6 +122,9 @@ def _find_matching_contexts(
         location_match = _LOCATION_RE.search(content) or _NAME_RE.search(content)
         if location_match:
             contexts_with_locations.append((path, location_match.group("path")))
+            line = location_match.groupdict().get("line")
+            if line is not None:
+                line_of[path] = int(line)
 
     if contexts_with_locations:
         matching = [
@@ -108,7 +139,6 @@ def _find_matching_contexts(
         matching = [p for p in contexts if test_stem in p.parent.name or test_name in str(p.parent)]
 
     if not matching:
-        # No match found — could be a new test, wrong results dir, or concurrent run
         logger.warning(
             "failure_snapshot_no_match",
             test_path=str(test_path),
@@ -117,38 +147,47 @@ def _find_matching_contexts(
         )
         return [], f"No error-context.md found for test '{test_path}'"
 
+    test_line = failure.line if failure is not None else None
+    if test_line is not None:
+        declared_here = [path for path in matching if line_of.get(path) == test_line]
+        unattributable = len(matching) > 1 or matching[0] in line_of
+        if not declared_here and unattributable:
+            logger.warning(
+                "failure_snapshot_no_test_match",
+                test_path=str(test_path),
+                test_line=test_line,
+                file_contexts=len(matching),
+            )
+            return [], f"No error-context.md for the test at line {test_line} of '{test_path}'"
+        matching = declared_here or matching
+
     if len(matching) > 1:
-        # Multiple matches — ambiguous (concurrent runs or stale artifacts)
-        # Pick the newest but log the ambiguity
-        matching = sorted(matching, key=lambda p: p.stat().st_mtime, reverse=True)
         logger.warning(
-            "failure_snapshot_ambiguous_match",
-            test_path=str(test_path),
-            matches=len(matching),
-            picked=str(matching[0]),
+            "failure_snapshot_ambiguous_match", test_path=str(test_path), matches=len(matching)
         )
+        return [], f"{len(matching)} error-context.md files could belong to '{test_path}'"
 
     return matching, None
 
 
-def read_failure_snapshot(results_dir: Path, test_path: Path | None = None) -> str:
+def read_failure_snapshot(
+    results_dir: Path, test_path: Path | None = None, failure: FailureIdentity | None = None
+) -> str:
     """Return the ARIA page snapshot for the specified test, or '' if unavailable.
 
-    When ``test_path`` is provided, filters error-context.md files by Playwright's
-    recorded test location, falling back to the result-directory name for older
-    artifacts. When None, falls back to legacy behavior (newest file by mtime
-    across all results).
-
-    Returns '' when no results dir, no matching snapshot, or file read fails (TOCTOU-safe),
-    so callers degrade gracefully.
+    Returns '' when there is no results dir, no matching snapshot, or the file read fails, so
+    callers degrade gracefully.
     """
-    return read_failure_snapshot_with_source(results_dir, test_path)[0]
+    return read_failure_snapshot_with_source(results_dir, test_path, failure)[0]
 
 
 def read_failure_snapshot_with_source(
-    results_dir: Path, test_path: Path | None = None
+    results_dir: Path, test_path: Path | None = None, failure: FailureIdentity | None = None
 ) -> tuple[str, Path | None]:
-    """Return a failure snapshot and its matching error-context.md path when available."""
+    """Return a failure snapshot and its matching error-context.md path when available.
+
+    ``failure`` identifies the failing test (see :func:`first_failure_identity`).
+    """
     if not results_dir.exists():
         return "", None
     try:
@@ -156,7 +195,7 @@ def read_failure_snapshot_with_source(
     except SandboxViolation as exc:
         logger.warning("failure_snapshot_sandbox_denied", path=str(results_dir), error=str(exc))
         return "", None
-    contexts, diagnostic = _find_matching_contexts(results_dir, test_path)
+    contexts, diagnostic = _find_matching_contexts(results_dir, test_path, failure)
     if not contexts:
         if diagnostic:
             logger.info("failure_snapshot_skipped", reason=diagnostic)

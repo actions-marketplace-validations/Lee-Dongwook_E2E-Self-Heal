@@ -19,9 +19,9 @@ from app.shadow import (
     ShadowSnapshot,
     ShadowWorkspace,
 )
-from app.shadow.runtime import SHADOW_PLACEHOLDER_MESSAGE, _build_run_result, run_shadow
 from app.shadow.context import ShadowContext
 from app.shadow.replay_bridge import create_shadow_test_artifacts
+from app.shadow.runtime import SHADOW_PLACEHOLDER_MESSAGE, _build_run_result, run_shadow
 from app.shadow.snapshot_store import SnapshotStore
 
 
@@ -193,7 +193,7 @@ def test_run_shadow_with_mock_playwright_and_snapshots(
             },
             method="POST",
         )
-        with urllib.request.urlopen(request) as response:  # noqa: S310
+        with urllib.request.urlopen(request) as response:
             decision = json.loads(response.read())
         assert decision["action"] == "fulfill"
         assert decision["response"]["body"] == "mocked_body"

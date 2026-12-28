@@ -96,7 +96,7 @@ jobs:
         steps:
             - name: E2E self-heal
               id: heal
-              uses: Lee-Dongwook/E2E-Self-Heal@v0.4.0
+              uses: Lee-Dongwook/E2E-Self-Heal@v0.7.0
               with:
                   test-path: tests/example.spec.ts
                   nvidia-api-key: ${{ secrets.NVIDIA_API_KEY }}
@@ -130,7 +130,7 @@ comments — a ready-to-copy workflow lives in
 ```yaml
 - name: E2E review
   id: review
-  uses: Lee-Dongwook/E2E-Self-Heal@v0.4.0
+  uses: Lee-Dongwook/E2E-Self-Heal@v0.7.0
   with:
       mode: review
       test-path: tests/example.spec.ts
@@ -215,7 +215,7 @@ cp .env.example .env    # set E2E_HEALER_LLM_API_KEY (or your provider's key)
 e2e-healer tests/login.spec.ts
 ```
 
-Works with **NVIDIA NIM (default), OpenAI, Anthropic (Claude), DeepSeek, OrcaRouter, or a local Ollama model** —
+Works with **NVIDIA NIM (default), OpenAI, Anthropic (Claude), DeepSeek, OrcaRouter, Nodecode, Hopscotch, TrustedRouter, or a local Ollama model** —
 see [Configuration](#configuration) to pick one. For the default, get a free NVIDIA NIM API
 key at [build.nvidia.com](https://build.nvidia.com/) (default model `minimaxai/minimax-m3.1-flash`).
 
@@ -300,6 +300,10 @@ Playwright browsers, and a scheduled CI job publishes its report without ever bl
 `--enforce-gates` applies the release gates (false-green 0%, refusal accuracy ≥ 95%, incorrect
 refusals ≤ 20%, once a rate covers 20+ scenarios) before a release. See the
 [safety benchmark reference](docs-site/docs/reference/safety-benchmark.mdx).
+`uv run e2e-healer architecture-benchmark` runs the same kind of scenarios through the repair
+graph and through a one-shot baseline (one proposal, one test run, the same guardrails and
+evidence) and compares them per class; see the
+[architecture benchmark reference](docs-site/docs/reference/architecture-benchmark.mdx).
 
 ## Configuration
 
@@ -313,12 +317,15 @@ changes.
 
 | Provider     | Install                    | Required env                                          | Structured outputs            | Notes                                                                           |
 | ------------ | -------------------------- | ----------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------- |
-| `nvidia`     | built-in (default)         | `E2E_HEALER_LLM_API_KEY` (or legacy `NVIDIA_API_KEY`) | strict `json_schema`          | OpenAI-compatible NIM endpoint; default `openai/gpt-oss-120b`.                  |
+| `nvidia`     | built-in (default)         | `E2E_HEALER_LLM_API_KEY` (or legacy `NVIDIA_API_KEY`) | strict `json_schema`          | OpenAI-compatible NIM endpoint; default `minimaxai/minimax-m3.1-flash`.         |
 | `openai`     | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `OPENAI_API_KEY`      | strict `json_schema` (native) | Set `LLM_BASE_URL` for Azure / OpenAI-compatible endpoints.                     |
 | `anthropic`  | `ai-driven-e2e[anthropic]` | `E2E_HEALER_LLM_API_KEY` **or** `ANTHROPIC_API_KEY`   | tool-use                      | No OpenAI `response_format`; schema enforced via Claude tool-use.               |
 | `ollama`     | `ai-driven-e2e[ollama]`    | none (local)                                          | native JSON-schema `format`   | Fully offline; smaller models are less reliable at strict JSON.                 |
 | `deepseek`   | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `DEEPSEEK_API_KEY`    | Responses API `json_schema`   | Stateless Responses API; default `deepseek-v4-flash`.                           |
-| `orcarouter` | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `ORCAROUTER_API_KEY`  | LangChain default             | OpenAI-compatible endpoint; default base URL is `https://api.orcarouter.ai/v1`. |
+| `orcarouter` | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `ORCAROUTER_API_KEY`  | strict `json_schema` (LangChain default) | OpenAI-compatible endpoint; default base URL is `https://api.orcarouter.ai/v1`. |
+| `nodecode`   | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `NODECODE_API_KEY`    | strict `json_schema` (LangChain default) | [Nodecode Cyber v1](https://nodecode.ai/docs/cyber) OpenAI-compatible endpoint; defaults to `https://api.nodecode.ai/v1` and `nodecode-cyber-v1`. |
+| `hopscotch`  | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `HOPSCOTCH_API_KEY`   | strict `json_schema` (LangChain default) | [Hopscotch](https://docs.hopscotchlabs.ai/integrations/overview) OpenAI-compatible LLM router; defaults to `https://api.hopscotchlabs.ai/v1` and `z-ai/glm-5.3`. |
+| `trustedrouter` | built-in                   | `E2E_HEALER_LLM_API_KEY` **or** `TRUSTEDROUTER_API_KEY` | strict `json_schema` (LangChain default) | [TrustedRouter](https://trustedrouter.com/docs?utm_source=e2e-healer) OpenAI-compatible LLM router; defaults to `https://api.trustedrouter.com/v1` and `deepseek/deepseek-v4-flash`. |
 
 All providers read the generic `E2E_HEALER_LLM_MODEL` / `E2E_HEALER_LLM_MAX_TOKENS` /
 `E2E_HEALER_LLM_BASE_URL`. On a structured-output parse failure the engine retries
@@ -369,6 +376,39 @@ E2E_HEALER_LLM_PROVIDER=orcarouter
 ORCAROUTER_API_KEY=your_orcarouter_api_key_here
 E2E_HEALER_LLM_MODEL=your_structured_output_model
 # ORCAROUTER_BASE_URL=https://api.orcarouter.ai/v1
+```
+
+### Using Nodecode
+
+[Nodecode](https://nodecode.ai/docs/cyber) is an optional OpenAI-compatible provider running Cyber v1 with [memory-only zero data retention](https://nodecode.ai/zero-data-retention). Select it explicitly; it never changes the default NVIDIA configuration. Supply either the generic `E2E_HEALER_LLM_API_KEY` or `NODECODE_API_KEY` (`sk-nc-...`). `NODECODE_BASE_URL` defaults to `https://api.nodecode.ai/v1` and `NODECODE_MODEL` defaults to `nodecode-cyber-v1`, both overridable via the generic `E2E_HEALER_LLM_*` variables. Structured calls send a strict `json_schema` response format, as for every OpenAI-compatible provider; the contributor reports Nodecode accepts it, but the maintainers have not run it.
+
+```bash
+E2E_HEALER_LLM_PROVIDER=nodecode
+NODECODE_API_KEY=sk-nc-...
+# E2E_HEALER_LLM_MODEL=nodecode-cyber-v1
+# NODECODE_BASE_URL=https://api.nodecode.ai/v1
+```
+
+### Using Hopscotch
+
+[Hopscotch](https://docs.hopscotchlabs.ai/integrations/overview) is an optional OpenAI-compatible LLM router with 500+ models at provider rate-card prices. Select it explicitly; it never changes the default NVIDIA configuration. Supply either the generic `E2E_HEALER_LLM_API_KEY` or `HOPSCOTCH_API_KEY` (keys at https://platform.hopscotchlabs.ai/keys). `HOPSCOTCH_BASE_URL` defaults to `https://api.hopscotchlabs.ai/v1` and `HOPSCOTCH_MODEL` defaults to `z-ai/glm-5.3`, both overridable via the generic `E2E_HEALER_LLM_*` variables. Model ids are pinned as `provider/model`. Empty generic key and base URL lines fall back to the Hopscotch variables, but an empty `E2E_HEALER_LLM_MODEL=` line counts as set and is rejected, so comment it out or remove it when you copy `.env.example`. Structured calls send a strict `json_schema` response format, as for every OpenAI-compatible provider.
+
+```bash
+E2E_HEALER_LLM_PROVIDER=hopscotch
+HOPSCOTCH_API_KEY=your_hopscotch_api_key_here
+# E2E_HEALER_LLM_MODEL=z-ai/glm-5.3
+# HOPSCOTCH_BASE_URL=https://api.hopscotchlabs.ai/v1
+```
+
+### Using TrustedRouter
+
+[TrustedRouter](https://trustedrouter.com/docs?utm_source=e2e-healer) is an optional OpenAI-compatible LLM router. Select it explicitly; it never changes the default NVIDIA configuration. Supply either the generic `E2E_HEALER_LLM_API_KEY` or `TRUSTEDROUTER_API_KEY` (keys at https://trustedrouter.com/console/api-keys?utm_source=e2e-healer). `TRUSTEDROUTER_BASE_URL` defaults to `https://api.trustedrouter.com/v1` and `TRUSTEDROUTER_MODEL` defaults to `deepseek/deepseek-v4-flash`, both overridable via the generic `E2E_HEALER_LLM_*` variables. Any id from the [public model list](https://api.trustedrouter.com/v1/models) whose `supported_parameters` include `structured_outputs` works, for example `anthropic/claude-sonnet-5.6`, `openai/gpt-6.2-sol` or `z-ai/glm-5.4`. Empty generic lines behave as described for Hopscotch above. Structured calls send a strict `json_schema` response format, and requests carry an `X-Title: e2e-healer` header that names the calling app.
+
+```bash
+E2E_HEALER_LLM_PROVIDER=trustedrouter
+TRUSTEDROUTER_API_KEY=your_trustedrouter_api_key_here
+# E2E_HEALER_LLM_MODEL=deepseek/deepseek-v4-flash
+# TRUSTEDROUTER_BASE_URL=https://api.trustedrouter.com/v1
 ```
 
 ### Using Anthropic (Claude)
@@ -441,11 +481,13 @@ PY
 
 | Variable                       | Default                               | Purpose                                                                          |
 | ------------------------------ | ------------------------------------- | -------------------------------------------------------------------------------- |
-| `E2E_HEALER_LLM_PROVIDER`      | `nvidia`                              | LLM backend: `nvidia`, `openai`, `anthropic`, `ollama`, `deepseek`, `orcarouter` |
+| `E2E_HEALER_LLM_PROVIDER`      | `nvidia`                              | LLM backend: `nvidia`, `openai`, `anthropic`, `ollama`, `deepseek`, `orcarouter`, `nodecode`, `hopscotch`, `trustedrouter` |
 | `E2E_HEALER_LLM_API_KEY`       | —                                     | API key for the selected provider                                                |
 | `E2E_HEALER_LLM_BASE_URL`      | —                                     | OpenAI-compatible endpoint (empty = SDK default)                                 |
 | `E2E_HEALER_LLM_MODEL`         | —                                     | Structured-Outputs-capable model                                                 |
 | `E2E_HEALER_LLM_MAX_TOKENS`    | `4096`                                | Completion token cap (headroom for reasoning)                                    |
+| `E2E_HEALER_LLM_TIMEOUT_SECONDS` | `120`                               | Seconds before one provider request gives up; raise it for slow local models     |
+| `E2E_HEALER_LLM_REQUESTS_PER_MINUTE` | `0`                           | Most model calls per minute, shared by all processes using the key (`0` = no limit) |
 | `E2E_HEALER_SENSITIVE_ENV_VARS` | —                                   | Variable names whose values are redacted from prompts, JSON, and logs             |
 | `E2E_HEALER_SENSITIVE_VALUES`  | —                                   | Literal values to redact (min 4 chars, masked, comma-separated)                   |
 | `E2E_HEALER_NVIDIA_API_KEY`    | —                                     | NVIDIA NIM API key (legacy; maps to `LLM_API_KEY`)                               |
@@ -454,6 +496,15 @@ PY
 | `E2E_HEALER_NVIDIA_MAX_TOKENS` | `4096`                                | Completion token cap (legacy)                                                    |
 | `ORCAROUTER_API_KEY`           | —                                     | OrcaRouter API key (used when provider is `orcarouter`)                          |
 | `ORCAROUTER_BASE_URL`          | `https://api.orcarouter.ai/v1`        | OrcaRouter OpenAI-compatible endpoint                                            |
+| `NODECODE_API_KEY`             | —                                     | Nodecode API key (used when provider is `nodecode`)                              |
+| `NODECODE_BASE_URL`            | `https://api.nodecode.ai/v1`          | Nodecode OpenAI-compatible endpoint                                              |
+| `NODECODE_MODEL`               | `nodecode-cyber-v1`                   | Nodecode default model (used when provider is `nodecode`)                        |
+| `HOPSCOTCH_API_KEY`            | (none)                                | Hopscotch API key (used when provider is `hopscotch`)                            |
+| `HOPSCOTCH_BASE_URL`           | `https://api.hopscotchlabs.ai/v1`     | Hopscotch OpenAI-compatible endpoint                                             |
+| `HOPSCOTCH_MODEL`              | `z-ai/glm-5.3`                        | Hopscotch default model (used when provider is `hopscotch`)                      |
+| `TRUSTEDROUTER_API_KEY`        | (none)                                | TrustedRouter API key (used when provider is `trustedrouter`)                    |
+| `TRUSTEDROUTER_BASE_URL`       | `https://api.trustedrouter.com/v1`    | TrustedRouter OpenAI-compatible endpoint                                         |
+| `TRUSTEDROUTER_MODEL`          | `deepseek/deepseek-v4-flash`          | TrustedRouter default model (used when provider is `trustedrouter`)              |
 | `E2E_HEALER_MAX_LOOPS`         | `3`                                   | Repair loop cap                                                                  |
 | `E2E_HEALER_PLAYWRIGHT_CMD`    | `npx playwright test`                 | Playwright invocation                                                            |
 | `E2E_HEALER_VERIFY_SELECTORS`  | `true`                                | Toggle live-DOM selector verification                                            |

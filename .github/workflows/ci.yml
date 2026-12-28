@@ -12,16 +12,21 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v7
 
       - name: Set up Python
         run: uv python install 3.13
 
       - name: Check lockfile is up to date
         run: uv lock --check
+
+      # An invalid dependabot.yml fails silently (Dependabot just never runs, #424), so check it
+      # against the published schema here.
+      - name: Validate Dependabot config
+        run: uvx check-jsonschema@0.39.0 --builtin-schema vendor.dependabot .github/dependabot.yml
 
       - name: Install dependencies
         run: uv sync --locked --extra dev
@@ -33,7 +38,7 @@ jobs:
         run: make coverage
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml
           path: coverage.xml
@@ -41,13 +46,13 @@ jobs:
   examples-repro:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: examples/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -62,7 +67,7 @@ jobs:
         run: pnpm exec playwright install chromium
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v7
 
       - name: Set up Python
         run: uv python install 3.13
@@ -97,7 +102,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout action
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: action
           persist-credentials: false
@@ -139,11 +144,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check, examples-repro, action-consumer, check-secret]
     if: needs.check-secret.outputs.has-key == 'true'
+    # A safety net only: provider calls time out in the engine itself (#471). One scenario,
+    # retries included, finishes in a few minutes.
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@v7
 
       - name: Set up Python
         run: uv python install 3.13
@@ -154,11 +162,11 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --locked --extra dev
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: examples/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm

@@ -4,10 +4,10 @@ import pytest
 from pydantic import ValidationError
 
 from app.benchmark import (
-    BenchmarkScenario,
     BenchmarkResult,
-    _count_prompt_tokens,
+    BenchmarkScenario,
     _benchmark_scenario,
+    _count_prompt_tokens,
     _line_containing,
     _tokenizer,
     example_scenarios,
@@ -132,7 +132,7 @@ def test_scenario_missing_its_change_patch_fails_loudly(tmp_path: Path) -> None:
     root = _corpus(tmp_path)
     (_write_scenario(root, "no-patch", _META) / "change.patch").unlink()
 
-    with pytest.raises(ValueError, match="missing change.patch"):
+    with pytest.raises(ValueError, match=r"missing change\.patch"):
         example_scenarios(tmp_path)
 
 

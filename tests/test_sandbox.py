@@ -2,14 +2,15 @@ from pathlib import Path
 
 import pytest
 
+import app.sandbox as sandbox_module
 from app.config import settings
 from app.sandbox import (
     SandboxViolation,
     assert_auto_discovered_target,
     assert_command_allowed,
+    assert_patch_boundary_allowed,
     assert_read_allowed,
     assert_write_allowed,
-    assert_patch_boundary_allowed,
 )
 from app.utils.files import atomic_write
 
@@ -61,8 +62,6 @@ def test_strict_rejects_symlink_escape(monkeypatch, tmp_path):
     link = root / "tests" / "linked.spec.ts"
     link.parent.mkdir(parents=True)
     outside.write_text("x")
-    import app.sandbox as sandbox_module
-
     original_resolve = sandbox_module._resolve
 
     def mock_resolve(path):
@@ -173,8 +172,6 @@ def test_auto_discovered_rejects_symlink_escape(monkeypatch, tmp_path):
     link = root / "tests" / "linked.spec.ts"
     link.parent.mkdir(parents=True)
     outside.write_text("x")
-    import app.sandbox as sandbox_module
-
     original_resolve = sandbox_module._resolve
 
     def mock_resolve(path):
